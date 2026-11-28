@@ -67,10 +67,17 @@ A.register({
       look: { body: 'skin', head: 'skin' },
       // look.head 显式给 'skin'：改前头部走默认的 lambert（光滑蛋壳），和躯干的皮肤质感对不上，
       // 两名打分员都写「头是光滑蛋」。质感统一后，无面头才读得出是同一层皮包着骨头
-      key: 'duller_v3',   // 加了 extend 的形状 → 新缓存键；以后再改形状继续往上加版本号
+      key: 'duller_v5',   // 加了 extend 的形状 → 新缓存键；以后再改形状继续往上加版本号
       // v2 → v3：返修改了末节指骨的方向（收回 Z）和整个低画质分支（3 段锥换 [3,2] 椭球），形状变了必须换键
+      // v4 → v5（返修 FE1R · repair-r7）：指节球高画质下限 [10, 6] → [12, 6]（见「指节」那一行）
+      // v3 → v4（返修 FE1R · repair-r6，主会话 M1：坐车被钝人打的时候头和关节球一眼数得出棱角）：下面写死的段数一律换成 A.roundSeg 按屏幕大小算
+      // （钝人会打坐车的人：高画质伸过来的手 / 腕 / 指按每米 1100 px、头 900、上臂 850（repair-r7 起人形的肩关节球 1050，NEAR_PX_HIGH.shoulder）、身子 560，低画质 420 / 340 / 320 / 256；一般实体 512。以 _archetypes.js SEG_NEAR / NEAR_PX_HIGH 为准）。高画质：头部凹陷按竖向半轴 ≥20×12、关节球 ≥10×6、
+      // 指节球 ≥8×6（repair-r7 起伸到眼前的指节 ≥12×6）、锁骨 / 肋骨 / 颈沟 / 指骨圆台 ≥8 段；低画质的骨节从 [3, 2] 提到 ≥[6, 4]（和人形低画质的关节一档）
       extend(b, d) {
         const H = d.H, hr = d.headR, shY = d.shoulderY, sw = d.shoulderW;
+        const q = hi ? 'high' : 'low', RS = A.roundSeg;
+        const SPH = (r, sc, cls) => RS(r * Math.max(...(sc || [1, 1, 1])), hi ? [6, 5] : [3, 2], q, hi ? [10, 6] : [6, 4], hi ? [24, 12] : [10, 5], cls);   // 骨节球（sc = 缩放，取最长的半轴；cls 部位）
+        const LMB = (r, cls) => RS(r, 5, q, hi ? 8 : 5, hi ? 16 : 8, cls);
 
         // ---- 1. 摇晃不自然的站姿（locomotion「站姿摇晃，走路动作不自然」）----
         // 构件的 hunch:0.25 给 spine 的基础姿势是 (-0.8*h, 0, 0)、head 是 (0.6*h, 0, 0)、armR 是 (0.55*h, 0, 0)；
@@ -90,13 +97,13 @@ A.register({
           for (const s of [-1, 1]) {
             const L = s < 0 ? 'L' : 'R';
             // 锁骨：沿肩线拉长的椭球，从胸口顶到肩峰
-            b.sphere('spine', 'body', 0.010 * H, [s * sw * 0.52, shY - 0.008 * H, -0.020 * H], [4.2, 0.85, 1.25], [3, 2], { tint: BONE });
+            b.sphere('spine', 'body', 0.010 * H, [s * sw * 0.52, shY - 0.008 * H, -0.020 * H], [4.2, 0.85, 1.25], SPH(0.010 * H, [4.2, 0.85, 1.25]), { tint: BONE });
             // 肩峰：肩头顶出来的一颗骨节
-            b.sphere('arm' + L, 'body', 0.020 * H, [s * sw * 0.95, shY + 0.004 * H, 0], [1.15, 0.80, 1], [3, 2], { tint: BONE });
+            b.sphere('arm' + L, 'body', 0.020 * H, [s * sw * 0.95, shY + 0.004 * H, 0], [1.15, 0.80, 1], SPH(0.020 * H, [1.15, 0.80, 1], 'arm'), { tint: BONE });
             // 肘、膝：比四肢本身还粗的关节球（构件只在 detail:'high' 给关节球，低画质原本是光秃的圆柱）。
             // 肘的 x 半径取 0.020H×1.10，和上一版 3 段锥的最宽处一样，低画质包围盒宽度不变
-            b.sphere('fore' + L, 'body', 0.020 * H, [s * sw, d.elbowY, 0], [1.10, 0.80, 1.05], [3, 2], { tint: BONE });
-            b.sphere('shin' + L, 'body', 0.026 * H, [s * d.hipW, d.kneeY, 0], [1.10, 0.85, 1], [3, 2], { tint: BONE });
+            b.sphere('fore' + L, 'body', 0.020 * H, [s * sw, d.elbowY, 0], [1.10, 0.80, 1.05], SPH(0.020 * H, [1.10, 0.80, 1.05], 'arm'), { tint: BONE });
+            b.sphere('shin' + L, 'body', 0.026 * H, [s * d.hipW, d.kneeY, 0], [1.10, 0.85, 1], SPH(0.026 * H, [1.10, 0.85, 1]), { tint: BONE });
           }
           return;
         }
@@ -106,19 +113,20 @@ A.register({
         // 上下各一道略亮的骨脊框住它——亮脊 + 暗碟读作「脸整个塌进去了」，而不会读成一张脸
         // 只留这一块平滑的暗凹陷，不加任何框边：出图实测过，凹陷上下再各加一道亮骨脊，
         // 立刻被读成「眉骨 + 嘴」，等于给无面的头安了一张脸，和选中版本「没有脸」冲突
-        b.sphere('head', 'head', hr * 0.86, [0, d.headY - hr * 0.02, -hr * 0.60], [1.00, 1.30, 0.42], [10, 8], { tint: HOLLOW });
+        // 段数按竖向半轴（hr × 0.86 × 1.30，正面看它的轮廓就是这一圈）算，至少 20×12（repair-r6 M1）
+        b.sphere('head', 'head', hr * 0.86, [0, d.headY - hr * 0.02, -hr * 0.60], [1.00, 1.30, 0.42], RS(hr * 0.86 * 1.30, [10, 8], q, hi ? [20, 12] : [10, 8], hi ? [32, 16] : [16, 8], 'head'), { tint: HOLLOW });
 
         // ---- 3. 脖颈与肩的骨感起伏（appearance「骨架脆弱」）----
         for (const s of [-1, 1]) {
           const L = s < 0 ? 'L' : 'R';
           // 锁骨：从胸口斜拉到肩峰
           b.limb('spine', 'body', [s * 0.012 * H, shY - 0.012 * H, -0.030 * H], [s * sw * 0.92, shY - 0.004 * H, -0.012 * H],
-            0.012 * H, 0.009 * H, 5, { tint: BONE });
+            0.012 * H, 0.009 * H, LMB(0.012 * H, 'arm'), { tint: BONE });
           // 肩峰：肩头顶出来的一颗骨节，比构件自带的肩关节球更高更靠外
-          b.sphere('arm' + L, 'body', 0.022 * H, [s * sw * 0.90, shY + 0.006 * H, 0], [1, 0.72, 0.95], [6, 5], { tint: BONE });
+          b.sphere('arm' + L, 'body', 0.022 * H, [s * sw * 0.90, shY + 0.006 * H, 0], [1, 0.72, 0.95], SPH(0.022 * H, null, 'arm'), { tint: BONE });
           // 颈侧凹沟：斜方肌塌下去的一条暗沟，把细脖子和骨感的肩连起来
           b.limb('head', 'body', [s * 0.022 * H, shY + 0.022 * H, 0.008 * H], [s * 0.034 * H, shY - 0.030 * H, 0.012 * H],
-            0.010 * H, 0.016 * H, 5, { tint: HOLLOW });
+            0.010 * H, 0.016 * H, LMB(0.016 * H, 'arm'), { tint: HOLLOW });
         }
 
         // ---- 4. 肋骨与髂嵴（appearance「骨架脆弱」）----
@@ -126,19 +134,19 @@ A.register({
           for (let i = 0; i < 3; i++) {
             const y = shY - (0.055 + i * 0.045) * H;
             b.limb('spine', 'body', [s * 0.014 * H, y + 0.010 * H, -0.035 * H], [s * 0.072 * H, y - 0.014 * H, 0.012 * H],
-              0.010 * H, 0.007 * H, 5, { tint: BONE });
+              0.010 * H, 0.007 * H, LMB(0.010 * H, 'arm'), { tint: BONE });
           }
-          b.sphere('hips', 'body', 0.028 * H, [s * d.hipW * 1.35, d.hipY + 0.045 * H, 0], [0.70, 1, 1.10], [6, 5], { tint: BONE });
+          b.sphere('hips', 'body', 0.028 * H, [s * d.hipW * 1.35, d.hipY + 0.045 * H, 0], [0.70, 1, 1.10], SPH(0.028 * H, [0.70, 1, 1.10]), { tint: BONE });
         }
 
         // ---- 5. 脆弱的关节（appearance「骨架脆弱」）----
         // 关节球比四肢本身还粗，读作「细棍上串着一串骨节」，这是「脆弱」在静止画面里最直接的表现
         for (const s of [-1, 1]) {
           const L = s < 0 ? 'L' : 'R', x = s * sw, hx = s * d.hipW;
-          b.sphere('fore' + L, 'body', 0.026 * H, [x, d.elbowY, 0], [1.15, 0.80, 1.05], [6, 5], { tint: BONE });          // 肘
-          b.sphere('fore' + L, 'body', 0.020 * H, [x, d.handY + 0.030 * H, 0], [1.10, 0.75, 1], [6, 4], { tint: BONE });  // 腕
-          b.sphere('shin' + L, 'body', 0.030 * H, [hx, d.kneeY, 0], [1.10, 0.85, 1], [6, 5], { tint: BONE });             // 膝
-          b.sphere('shin' + L, 'body', 0.022 * H, [hx, 0.075 * H, -0.008 * H], [1, 0.80, 1], [6, 4], { tint: BONE });     // 踝
+          b.sphere('fore' + L, 'body', 0.026 * H, [x, d.elbowY, 0], [1.15, 0.80, 1.05], SPH(0.026 * H, [1.15, 0.80, 1.05], 'arm'), { tint: BONE });          // 肘
+          b.sphere('fore' + L, 'body', 0.020 * H, [x, d.handY + 0.030 * H, 0], [1.10, 0.75, 1], SPH(0.020 * H, [1.10, 0.75, 1], 'hand'), { tint: BONE });  // 腕
+          b.sphere('shin' + L, 'body', 0.030 * H, [hx, d.kneeY, 0], [1.10, 0.85, 1], SPH(0.030 * H, [1.10, 0.85, 1]), { tint: BONE });             // 膝
+          b.sphere('shin' + L, 'body', 0.022 * H, [hx, 0.075 * H, -0.008 * H], [1, 0.80, 1], SPH(0.022 * H), { tint: BONE });     // 踝
         }
 
         // ---- 6. 过长手臂末端的细长手指（appearance「手臂很长，可以伸到很远」）----
@@ -156,11 +164,12 @@ A.register({
           const L = s < 0 ? 'L' : 'R', x = s * sw;
           for (let i = 0; i < 4; i++) {
             const fz = (i - 1.5) * 0.017 * H - 0.020 * H;
-            b.limb('fore' + L, 'body', [x, d.handY - 0.085 * H, fz], [x - s * 0.009 * H, d.handY - 0.094 * H, fz - 0.019 * H], fw * 0.52, fw * 0.34, 4);
-            b.sphere('fore' + L, 'body', fw * 0.62, [x, d.handY - 0.085 * H, fz], null, [5, 4], { tint: BONE });
+            b.limb('fore' + L, 'body', [x, d.handY - 0.085 * H, fz], [x - s * 0.009 * H, d.handY - 0.094 * H, fz - 0.019 * H], fw * 0.52, fw * 0.34, LMB(fw * 0.52, 'hand'));
+            // 返修 FE1R · repair-r7（M1 检查：infection k 组驾驶座看扣血那一帧，伸到眼前的指节 [10, 6] 投影半径 20 px、0.98 px，贴着上限）：高画质下限 [12, 6]
+            b.sphere('fore' + L, 'body', fw * 0.62, [x, d.handY - 0.085 * H, fz], null, RS(fw * 0.62, [5, 4], q, hi ? [12, 6] : [5, 4], hi ? [16, 8] : [8, 4], 'hand'), { tint: BONE });
           }
           // 拇指：也接一节，朝身体内侧
-          b.limb('fore' + L, 'body', [x + s * 0.020 * H, d.handY - 0.020 * H, 0.025 * H], [x + s * 0.032 * H, d.handY - 0.058 * H, -0.006 * H], fw * 0.50, fw * 0.32, 4);
+          b.limb('fore' + L, 'body', [x + s * 0.020 * H, d.handY - 0.020 * H, 0.025 * H], [x + s * 0.032 * H, d.handY - 0.058 * H, -0.006 * H], fw * 0.50, fw * 0.32, LMB(fw * 0.50, 'hand'));
         }
       },
     }), { label: 'duller' });

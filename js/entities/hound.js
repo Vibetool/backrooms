@@ -49,6 +49,9 @@ A.register({
   // 依据：「能记住环境、在脑中绘制地图、能认脸」→ 有游荡巡逻而非固定原地；
   // 「成群狩猎」只见于未计入的论坛帖，density 里明确写 unverified → 不用群猎骨架(A.pack)，用单体追猎者；嗅觉选中版本未提，smell:false
   anim: { gait: 'crawl', stride: 1.1, strike: 'bite', stateSounds: { chase: 'growl' } },
+  // 打坐在叉车上的人（返修 FE1R · repair-r1：以前咬不到坐车的人，叉车成了安全屋）：扑起来、嘴咬到司机近侧肩膀外侧（_archetypes.js seatLeap），
+  // 扑的时候两条前腿往后收（不往下伸进发动机盖）。攻击距离、扣血、出手时机不变
+  seatStrike: { kind: 'leap', reach: 1.6, tuck: { armL: [-1.1, 0, 0], armR: [-1.1, 0, 0] } },
   // 依据：「四足行走；后腿结构使其无法直立」。形态改成四肢着地的人形后骨骼名也跟着换了（人形骨架是
   // armL/foreL/legL/shinL，四足骨架才是 legFL/shinFL…），所以 gait 由 'quad' 改成同样是四肢着地、
   // 但驱动人形骨骼名的 'crawl'——不改就会四条腿都不动。这是模型骨骼绑定的配套改动，不是行为/数值改动：
@@ -68,9 +71,11 @@ A.register({
       // body/head：皮革色，选中版本未写体色，非设定（「其毛皮是后室里少数皮革来源之一」）；
       // fur：背上那条黑色蓬乱的毛；glow：白色发光眼
       look: { body: 'skin', head: 'skin', fur: 'fur' },
-      key: 'hound_crawler_v2',   // 模型重做 → 换缓存键，否则同一页面里会复用旧的四足几何
+      key: 'hound_crawler_v3',   // 模型重做 → 换缓存键，否则同一页面里会复用旧的四足几何
+      // v2 → v3（返修 FE1R · repair-r6，主会话 M1）：发光眼、肋骨、钝爪写死的段数换成 A.roundSeg 按屏幕大小算（猎犬扑上来咬坐车的人：眼睛按头那一档、
+      // 爪按伸过来那一档）。脊柱棘突、背毛、牙是尖的锥（底埋在身体 / 颚里，看得到的是三角形的侧影），不算圆的东西，段数照旧
       extend(b, d) {
-        const hr = d.headR, hy = d.headY;
+        const hr = d.headR, hy = d.headY, q = hi ? 'high' : 'low', RS = A.roundSeg;
         const backZ = 0.055 * d.H;   // 躯干背面：绑定姿势下 +Z 是背，四肢着地姿势里转成朝上
 
         // ---- 1. 四肢着地的基础姿势（userOverride：长臂撑地、脊柱拱起、膝盖反向蜷曲着地）----
@@ -103,7 +108,7 @@ A.register({
         if (hi) for (const s of [-1, 1]) for (let i = 0; i < 3; i++) {
           const y = d.shoulderY - (0.10 + i * 0.055) * d.H;
           b.limb('spine', 'body', [s * 0.012 * d.H, y + 0.012 * d.H, backZ * 0.75], [s * 0.075 * d.H, y - 0.018 * d.H, -0.03 * d.H],
-            0.011 * d.H, 0.007 * d.H, 5, { tint: BONE });
+            0.011 * d.H, 0.007 * d.H, RS(0.011 * d.H, 5, q, 8, 16), { tint: BONE });
         }
 
         // ---- 5. 背上一长条黑色蓬乱的毛（fandom「背上有一长条黑色蓬乱的毛，远处易辨认、易与人区分」）----
@@ -150,7 +155,7 @@ A.register({
         // ---- 7. 双眼白光 + 眼窝骨脊（fandom「眼睛闪着醒目的白光，在黑暗中远远就能认出」「眼睛失去色素」）----
         for (const s of [-1, 1]) {
           const ex = s * hr * 0.42;
-          b.sphere('head', 'glow', 0.035, [ex, hy + hr * 0.16, -hr * 0.72], null, [6, 4]);   // 尺寸沿用改前的 0.035
+          b.sphere('head', 'glow', 0.035, [ex, hy + hr * 0.16, -hr * 0.72], null, RS(0.035, [6, 4], q, hi ? [10, 6] : [8, 4], [24, 12], 'head'));   // 尺寸沿用改前的 0.035
           // 眼窝上缘的骨脊：把发光的眼睛压进眼窝里，不再是贴在光滑蛋壳上的两块白斑
           if (hi) b.box('head', 'head', [hr * 0.46, hr * 0.14, hr * 0.30], [ex, hy + hr * 0.40, -hr * 0.70], [0.25, 0, s * 0.18], { tint: BONE });
         }
@@ -163,7 +168,7 @@ A.register({
             const cz = (c - 1) * 0.019 * d.H - 0.020 * d.H;
             // 向前趴伏、几乎不再向下：手掌已经贴在地面上，爪子再往下扎就穿到地板底下去了
             b.limb('fore' + L, 'body', [x + s * 0.004 * d.H, d.handY - 0.082 * d.H, cz],
-              [x + s * 0.010 * d.H, d.handY - 0.100 * d.H, cz - 0.026 * d.H], 0.009 * d.H, 0.007 * d.H, 4, { tint: CLAW });
+              [x + s * 0.010 * d.H, d.handY - 0.100 * d.H, cz - 0.026 * d.H], 0.009 * d.H, 0.007 * d.H, RS(0.009 * d.H, 4, q, 8, 16, 'hand'), { tint: CLAW });
           }
         }
       },

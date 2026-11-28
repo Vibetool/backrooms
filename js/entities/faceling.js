@@ -77,9 +77,12 @@ A.register({
       colors: { body: 0xc9a888, hair: 0x2b2318 },
       // 依据："发色、肤色…各不相同"没有指定具体色号 → 取中性肤色/发色，非设定
       look: { body: 'skin', hair: 'fur' },
-      key: 'faceling_v5',   // extend 里的形状/tint 变了就换键：几何按键缓存，不换会在同一页面里拿到旧模型（本轮 feet:low + 鞋底对齐，几何变了必须抬版本号）
+      key: 'faceling_v6',   // extend 里的形状/tint 变了就换键：几何按键缓存，不换会在同一页面里拿到旧模型（本轮 feet:low + 鞋底对齐，几何变了必须抬版本号）
+      // v5 → v6（返修 FE1R · repair-r6，主会话 M1「faceling 这类写死低段数的」）：发冠、发缕、下巴、耳朵、上衣、裤腿写死的段数换成 A.roundSeg 按屏幕大小算
+      // （每米 512 px，和别的实体一样；不少于原来的）
       extend(b, d) {
         if (low) return;   // 低画质保持简版
+        const RS = (r, leg) => A.roundSeg(r, leg, 'high');
         // RigBuilder 的坐标是模型空间绝对坐标（原点在脚下），不是相对父骨骼的偏移（_TEMPLATE.md 6.6）
         const H = d.H, hr = d.headR, hy = d.headY;
         const th = 1 - 0.45 * 0.10;   // = humanoid 内部的 th = (1 − 0.45·thin)·bulk，上面 thin:0.1 / bulk 缺省 1
@@ -92,10 +95,10 @@ A.register({
         // 发冠的纬度段数由 5 收到 4：它是罩在颅顶的一块半球壳，少一圈纬线在 640 px 出图上看不出来，省 16 个三角面。
         // 经度段数必须留 8：发冠半径 1.06·hr、X 向缩到 0.92，八边形的内切半径 0.975·0.924 = 0.90·hr 还盖得住
         // 头部椭球的 0.86·hr；收到 7 边就是 0.878·hr，头会从发冠的平face 里戳出来
-        b.sphere('head', 'body', hr * 1.06, [0, hy + hr * 0.30, hr * 0.06], [0.92, 1.02, 0.98], [8, 4], { tint: HAIR });
+        b.sphere('head', 'body', hr * 1.06, [0, hy + hr * 0.30, hr * 0.06], [0.92, 1.02, 0.98], RS(hr * 1.06, [8, 4]), { tint: HAIR });
         for (let i = 0; i < 3; i++) {   // 额前碎发，压在发际线上（原来是一根横方条，出图读成一条发箍）
           const x0 = (i - 1) * hr * 0.44;
-          b.limb('head', 'body', [x0, hy + hr * 0.78, -hr * 0.46], [x0 * 1.25, hy + hr * 0.34, -hr * 0.78], hr * 0.10, hr * 0.040, 3, { tint: HAIR });
+          b.limb('head', 'body', [x0, hy + hr * 0.78, -hr * 0.46], [x0 * 1.25, hy + hr * 0.34, -hr * 0.78], hr * 0.10, hr * 0.040, RS(hr * 0.10, 3), { tint: HAIR });
         }
         for (let i = 0; i < 11; i++) {
           const phi = (-0.64 + 1.28 * (i / 10)) * Math.PI;   // 从右侧绕过后脑到左侧，正面缺口留给脸
@@ -104,7 +107,7 @@ A.register({
           // 出图都还是几条挂在头两侧的方棍（两名打分员说的"方形头盔""一截圆筒"）。
           // 根数降下来之后靠"细而多"里的"多"没了，就把每缕稍微加粗、并保留长短参差，出图核对过仍不是方棍
           const len = hr * (1.15 + 0.95 * ((i * 7) % 5) / 4);
-          b.limb('head', 'body', [x0 * 0.98, hy + hr * 0.70, z0 * 0.98], [x0 * 1.03, hy + hr * 0.62 - len, z0 * 1.04], hr * 0.13, hr * 0.050, 3, { tint: HAIR });
+          b.limb('head', 'body', [x0 * 0.98, hy + hr * 0.70, z0 * 0.98], [x0 * 1.03, hy + hr * 0.62 - len, z0 * 1.04], hr * 0.13, hr * 0.050, RS(hr * 0.13, 3), { tint: HAIR });
         }
 
         // 依据："人体结构…唯独脸上没有任何五官（无眼、无口、无鼻）"——原文只否掉了眼/口/鼻这三样，
@@ -115,18 +118,18 @@ A.register({
         b.box('head', 'head', [hr * 0.62, hr * 0.26, hr * 0.44], [0, hy - hr * 0.84, -hr * 0.30]);
         // 段数由 [6,5] 一路收到 [4,3]：下巴和耳朵都只有 2 厘米出头，出图上分不出这一档差别。
         // 它们是往外鼓的附加块、不需要包住任何东西，所以不受"内切半径要盖住底下圆台"的限制，能收到最低档
-        b.sphere('head', 'head', hr * 0.20, [0, hy - hr * 0.98, -hr * 0.34], [1.0, 0.75, 0.85], [4, 3]);
-        for (const s of [-1, 1]) b.sphere('head', 'head', hr * 0.22, [s * hr * 0.92, hy - hr * 0.02, hr * 0.06], [0.42, 1.0, 0.80], [4, 3]);
+        b.sphere('head', 'head', hr * 0.20, [0, hy - hr * 0.98, -hr * 0.34], [1.0, 0.75, 0.85], RS(hr * 0.20, [4, 3]));
+        for (const s of [-1, 1]) b.sphere('head', 'head', hr * 0.22, [s * hr * 0.92, hy - hr * 0.02, hr * 0.06], [0.42, 1.0, 0.80], RS(hr * 0.22, [4, 3]));
 
         // 依据："衣着…各不相同"——构件自带的 clothes 只有领口/腰带/袖口这些细条，远看还是裸的；
         // 再叠一件包住胸腰的上衣、一条包住骨盆和双腿的裤子、两只鞋，用 tint 区分布色与肤色。
         // 半径都取得比底下的躯干/四肢圆台略大一圈，才不会被身体穿出来（尺寸公式见 _archetypes.js buildHumanoid）
-        b.limb('spine', 'body', [0, d.hipY + 0.055 * H, 0], [0, d.shoulderY + 0.005 * H, 0], 0.115 * H * th, 0.118 * H * th, 8, 0.78, { tint: SHIRT });
+        b.limb('spine', 'body', [0, d.hipY + 0.055 * H, 0], [0, d.shoulderY + 0.005 * H, 0], 0.115 * H * th, 0.118 * H * th, RS(0.118 * H * th, 8), 0.78, { tint: SHIRT });
         b.box('hips', 'body', [0.198 * H * th, 0.115 * H, 0.118 * H * th], [0, d.hipY + 0.018 * H, 0], { tint: PANTS });
         for (const s of [-1, 1]) {
           const L = s < 0 ? 'L' : 'R', hx = s * d.hipW;
-          b.limb('leg' + L, 'body', [hx, d.hipY + 0.01 * H, 0], [hx, d.kneeY + 0.02 * H, 0], 0.050 * H * th, 0.040 * H * th, 6, { tint: PANTS });
-          b.limb('shin' + L, 'body', [hx, d.kneeY + 0.01 * H, 0], [hx, 0.085 * H, 0], 0.040 * H * th, 0.030 * H * th, 6, { tint: PANTS });
+          b.limb('leg' + L, 'body', [hx, d.hipY + 0.01 * H, 0], [hx, d.kneeY + 0.02 * H, 0], 0.050 * H * th, 0.040 * H * th, RS(0.050 * H * th, 6), { tint: PANTS });
+          b.limb('shin' + L, 'body', [hx, d.kneeY + 0.01 * H, 0], [hx, 0.085 * H, 0], 0.040 * H * th, 0.030 * H * th, RS(0.040 * H * th, 6), { tint: PANTS });
           // 鞋心由 0.030·H 降到 0.029·H：高 0.058·H 的方块正好从 y=0 起算，鞋底与地面齐平。
           // 构件的脚掌原来就是从 y=0 长到 0.03·H，上面 feet:low 把它关掉之后，得由鞋来接管这个着地面，
           // 否则整只会悬空 2.5 毫米（看不出来，但没有理由留这个偏差）
@@ -256,7 +259,7 @@ A.register({
       hands: low,       // 高画质连手掌方块和手指一起去掉，小臂直接化进指尖的虚影里（"幽灵般"）
       claws: 0,         // 构件自带的爪长 0.07·H、又直又尖，出图是一排利爪；原文说它"力量不足以造成重大伤害"，
                         // 不能给它一副凶器。改在下面的 extend 里自己加短而软的指尖虚影（同样走 claw 槽位的更透材质）
-      key: 'faceling_shadow_v2',   // extend 里的形状变了就换键
+      key: 'faceling_shadow_v3',   // extend 里的形状变了就换键（v3：返修 FE1R · repair-r6 M1，外壳球、躯干外壳的段数按屏幕大小算）
       extend(b, d) {
         if (low) return;   // 低画质保持简版
         // RigBuilder 的坐标是模型空间绝对坐标（原点在脚下），不是相对父骨骼的偏移（_TEMPLATE.md 6.6）
@@ -265,8 +268,8 @@ A.register({
 
         // 头和躯干各罩一层更透的外壳：比本体大一圈，于是边缘是"实心黑 → 半透黑 → 空气"两层过渡，
         // 而不是一团纯黑（要求：暗影形态要有边缘层次）
-        b.sphere('head', 'hair', hr * 1.30, [0, hy, hr * 0.05], [0.90, 1.16, 0.96], [10, 8]);
-        b.limb('spine', 'hair', [0, d.hipY + 0.03 * H, 0], [0, d.shoulderY + 0.045 * H, 0], 0.125 * H * th, 0.128 * H * th, 8, 0.80);
+        b.sphere('head', 'hair', hr * 1.30, [0, hy, hr * 0.05], [0.90, 1.16, 0.96], A.roundSeg(hr * 1.30 * 1.16, [10, 8], 'high'));
+        b.limb('spine', 'hair', [0, d.hipY + 0.03 * H, 0], [0, d.shoulderY + 0.045 * H, 0], 0.125 * H * th, 0.128 * H * th, A.roundSeg(0.128 * H * th, 8, 'high'), 0.80);
         // 髋部垂下一圈长短不一的裾角：站立的人偶轮廓被打散成飘拂的下摆
         for (let i = 0; i < 9; i++) {
           const a = i / 9 * Math.PI * 2 + 0.4, x = Math.sin(a), z = Math.cos(a);

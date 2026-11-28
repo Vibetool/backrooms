@@ -57,12 +57,15 @@ function headPt(hr, headY, ux, uy) {
 }
 // 一颗吸盘：球心沿外法线往皮肉里埋 0.55r，只露出一个小圆顶（不是整颗球贴在外面）；
 // pit 为真时中央再顶出一颗更小的暗色球，就是吸盘中间那个孔
-function sucker(b, bone, slot, q, r, seg, pit) {
-  const p = q.p, n = q.n;
+// 返修 FE1R · repair-r6（主会话 M1）：吸盘以前是 [4, 2] 的八面体（埋进去一半，露出来的是一个四棱锥尖），驾驶座看扣血那一帧前臂上的吸盘 20 px 宽、
+// 数得出棱。改成按屏幕大小定段数（A.roundSeg：前臂、手背上的按伸过来那一档每米 1000 px，上臂 700，头 800，别处 512）。
+// 还是整颗球（只建露出来的圆帽省不了多少：细胳膊表面弯得厉害，帽沿要建到 90° 才埋得住）
+function sucker(b, bone, slot, q, r, seg, pit, cls) {
+  const p = q.p, n = q.n, Q = BR.game && BR.game.settings && BR.game.settings.quality === 'low' ? 'low' : 'high';
   const cx = p[0] - n[0] * r * 0.48, cy = p[1] - n[1] * r * 0.48, cz = p[2] - n[2] * r * 0.48;
-  b.sphere(bone, slot, r, [cx, cy, cz], null, seg, { tint: SUCK_RIM });
+  b.sphere(bone, slot, r, [cx, cy, cz], null, A.roundSeg(r, seg, Q, Q === 'low' ? seg : [10, 5], [16, 8], cls), { tint: SUCK_RIM });
   // 吸孔往外再顶一点（0.2r → 0.26r）：埋得浅一点，正面看得到的是暗心而不是被亮边挡住的一圈影子
-  if (pit) b.sphere(bone, slot, r * 0.42, [cx + n[0] * r * 0.26, cy + n[1] * r * 0.26, cz + n[2] * r * 0.26], null, [4, 2], { tint: SUCK_PIT });
+  if (pit) b.sphere(bone, slot, r * 0.42, [cx + n[0] * r * 0.26, cy + n[1] * r * 0.26, cz + n[2] * r * 0.26], null, A.roundSeg(r * 0.42, [4, 2], Q, [4, 2], [12, 6], cls), { tint: SUCK_PIT });
 }
 
 A.register({
@@ -112,7 +115,8 @@ A.register({
         // 依据：「高大、淡黄色(pale yellow)的人形」→ body 取淡黄色；头部略调浅表现「眼睛深陷、白色」的苍白感
         look: { body: 'skin', head: 'skin' },
         // 依据：「外层皮肉布满微小凸起，类似章鱼触手上的吸盘」→ skin 材质的斑驳纹理打底，凸起本身在 extend 里建成形状
-        key: 'skin_stealer_true_v4',   // extend 的形状 / tint 变了就换键：几何缓存按键取，不换会拿到旧模型（v2 = M1 的眼睛，v3 = M2 加吸盘与眼窝骨脊，v4 = 吸盘明暗加大）
+        key: 'skin_stealer_true_v5',   // extend 的形状 / tint 变了就换键：几何缓存按键取，不换会拿到旧模型（v2 = M1 的眼睛，v3 = M2 加吸盘与眼窝骨脊，v4 = 吸盘明暗加大，
+                                       // v5 = 返修 FE1R · repair-r6 M1：吸盘、眼窝、眉弓的段数按屏幕大小算）
         extend(b, d) {
           const T = window.THREE, hr = d.headR, H = d.H;
           // ---------- 深陷的非发光白眼 ----------
@@ -122,7 +126,8 @@ A.register({
           // 压扁的白眼珠（EYE_WHITE），两片都顺着脸部曲面的法线摆、只探出表面一点点，看起来是阴影里的一颗白眼，而不是凸出来的眼珠。
           // 第一版（半径 0.1·hr 的小白球大半埋进头里）全身出图只差 63 个像素，6 m 外看不见，所以放大并加了眼窝
           const EX = 0.32, EY = 0.05;
-          const ES = hi ? [8, 5] : [6, 4];   // 低画质把两片眼睛的分段降一档：40 px 见方的小片看不出差别，省下的面数留给吸盘
+          // 低画质把两片眼睛的分段降一档：40 px 见方的小片看不出差别，省下的面数留给吸盘。返修 FE1R · repair-r6（M1）：按屏幕大小（头那一档）算，不少于原来的
+          const ES = A.roundSeg(0.24 * hr, hi ? [8, 5] : [6, 4], hi ? 'high' : 'low', hi ? [8, 5] : [6, 4], [20, 10], 'head');
           const ez = AZ * Math.sqrt(1 - (EX / AX) ** 2 - (EY / AY) ** 2);
           for (const s of [-1, 1]) {
             const p = new T.Vector3(s * EX * hr, d.headY + EY * hr, -ez * hr);
@@ -139,8 +144,8 @@ A.register({
               const brow0 = headPt(hr, d.headY, s * 0.12, 0.36), brow1 = headPt(hr, d.headY, s * 0.55, 0.26);
               const lid0 = headPt(hr, d.headY, s * 0.14, -0.2), lid1 = headPt(hr, d.headY, s * 0.5, -0.12);
               const out = (q, k) => [q.p[0] + q.n[0] * k, q.p[1] + q.n[1] * k, q.p[2] + q.n[2] * k];
-              b.limb('head', 'head', out(brow0, hr * 0.03), out(brow1, hr * 0.03), hr * 0.075, hr * 0.055, 5, { tint: BROW });
-              b.limb('head', 'head', out(lid0, hr * 0.02), out(lid1, hr * 0.02), hr * 0.055, hr * 0.04, 5, { tint: BROW });
+              b.limb('head', 'head', out(brow0, hr * 0.03), out(brow1, hr * 0.03), hr * 0.075, hr * 0.055, A.roundSeg(hr * 0.075, 5, 'high', 8, 16, 'head'), { tint: BROW });
+              b.limb('head', 'head', out(lid0, hr * 0.02), out(lid1, hr * 0.02), hr * 0.055, hr * 0.04, A.roundSeg(hr * 0.055, 5, 'high', 8, 16, 'head'), { tint: BROW });
             }
           }
 
@@ -157,24 +162,24 @@ A.register({
             for (const c of [-1, 1]) for (let i = 0; i < (hi ? 3 : 2); i++) {
               const t = hi ? 0.18 + i * 0.3 : 0.28 + i * 0.36;
               const y = lerp(d.elbowY, foreBotY, t), r = lerp(rA1, rF1, t);
-              sucker(b, 'fore' + L, 'body', limbPt(x, 0, y, r, c * 0.55), rFore, SEG, hi);
+              sucker(b, 'fore' + L, 'body', limbPt(x, 0, y, r, c * 0.55), rFore, SEG, hi, 'hand');
             }
             if (!hi) {
               // 低画质只再补上臂两颗，够看出"手臂上一串疙瘩"就行
-              for (const c of [-1, 1]) sucker(b, 'arm' + L, 'body', limbPt(x, 0, lerp(armTopY, d.elbowY, 0.55), lerp(rA0, rA1, 0.55), c * 0.5), rArm, SEG, false);
+              for (const c of [-1, 1]) sucker(b, 'arm' + L, 'body', limbPt(x, 0, lerp(armTopY, d.elbowY, 0.55), lerp(rA0, rA1, 0.55), c * 0.5), rArm, SEG, false, 'arm');
               continue;
             }
             for (const c of [-1, 1]) for (let i = 0; i < 2; i++) {
               const t = 0.3 + i * 0.36;
               const y = lerp(armTopY, d.elbowY, t), r = lerp(rA0, rA1, t);
-              sucker(b, 'arm' + L, 'body', limbPt(x, 0, y, r, c * 0.5), rArm, SEG, false);
+              sucker(b, 'arm' + L, 'body', limbPt(x, 0, y, r, c * 0.5), rArm, SEG, false, 'arm');
             }
             // 肩头一颗（肩关节球半径 0.031·H·th）
-            sucker(b, 'arm' + L, 'body', limbPt(x, 0, armTopY + 0.008 * H, 0.031 * H * TH, s * 0.45), rArm, SEG, false);
+            sucker(b, 'arm' + L, 'body', limbPt(x, 0, armTopY + 0.008 * H, 0.031 * H * TH, s * 0.45), rArm, SEG, false, 'arm');
             // 手背两颗：徒手撕碎猎物的那只手上也有凸起（手套状的手是 0.035·H·th+0.01 宽的方块）
             for (let i = 0; i < 2; i++) {
               const hy = d.handY - 0.005 * H + (i ? 0.022 * H : -0.012 * H);
-              sucker(b, 'fore' + L, 'body', { p: [x + s * 0.004 * H, hy, -(0.025 * H * TH + 0.005)], n: [0, 0, -1] }, rFore * 0.85, SEG, false);
+              sucker(b, 'fore' + L, 'body', { p: [x + s * 0.004 * H, hy, -(0.025 * H * TH + 0.005)], n: [0, 0, -1] }, rFore * 0.85, SEG, false, 'hand');
             }
             // 大腿两颗 + 小腿一颗（大腿 0.042→0.033·H·th，小腿 0.032→0.022·H·th）
             const hx = s * d.hipW;
@@ -193,20 +198,20 @@ A.register({
           for (const f of FRONT) {
             const y = lerp(waistY, chestY, f[1]), a = bodyAt(y);
             if (!hi && FRONT.indexOf(f) > 2) break;
-            b.sphere('spine', 'body', rBody, (q => [q.p[0] - q.n[0] * rBody * 0.55, q.p[1], q.p[2] - q.n[2] * rBody * 0.55])(ovalPt(f[0], y, a, a * 0.72, -1)), null, SEG, { tint: SUCK_RIM });
+            sucker(b, 'spine', 'body', (q => ({ p: [q.p[0] - q.n[0] * rBody * 0.07, q.p[1], q.p[2] - q.n[2] * rBody * 0.07], n: q.n }))(ovalPt(f[0], y, a, a * 0.72, -1)), rBody, SEG, false);   // 球心埋 0.55r（= 0.48r + 0.07r）
           }
           if (hi) {
             for (const f of [[-0.04 * H, 0.72], [0.04 * H, 0.6], [-0.02 * H, 0.44], [0.05 * H, 0.34]]) {
               const y = lerp(waistY, chestY, f[1]), a = bodyAt(y);
               const q = ovalPt(f[0], y, a, a * 0.72, 1);
-              b.sphere('spine', 'body', rBody * 0.9, [q.p[0] - q.n[0] * rBody * 0.5, q.p[1], q.p[2] - q.n[2] * rBody * 0.5], null, SEG, { tint: SUCK_RIM });
+              sucker(b, 'spine', 'body', { p: [q.p[0] - q.n[0] * rBody * 0.068, q.p[1], q.p[2] - q.n[2] * rBody * 0.068], n: q.n }, rBody * 0.9, SEG, false);   // 球心埋 0.5r·0.9 ≈ 0.48·0.9r + 0.068r
             }
             // 颈两侧各一颗（脖子是 0.028·H·th 的细圆台）
-            for (const s of [-1, 1]) sucker(b, 'head', 'body', limbPt(0, 0, d.shoulderY + 0.02 * H, 0.027 * H * TH, s * 1.15), rHead, SEG, false);
+            for (const s of [-1, 1]) sucker(b, 'head', 'body', limbPt(0, 0, d.shoulderY + 0.02 * H, 0.027 * H * TH, s * 1.15), rHead, SEG, false, 'head');
           }
           // 脸颊 / 太阳穴：说明凸起"布满"外层皮肉，连脸上都有，头部特写镜头里看得见
           const CHEEK = hi ? [[0.52, -0.42], [0.66, -0.06]] : [[0.56, -0.3]];
-          for (const s of [-1, 1]) for (const c of CHEEK) sucker(b, 'head', 'head', headPt(hr, d.headY, s * c[0], c[1]), rHead, SEG, false);
+          for (const s of [-1, 1]) for (const c of CHEEK) sucker(b, 'head', 'head', headPt(hr, d.headY, s * c[0], c[1]), rHead, SEG, false, 'head');
         },
       }),
     }, { form: 'disguise', label: 'skin_stealer' });

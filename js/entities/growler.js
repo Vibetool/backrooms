@@ -70,6 +70,9 @@ A.register({
     lurkDark: true, darkThreshold: A.LIGHT.dim,   // 依据：偏好黑暗区域做巢
     lure: { sound: 'static', range: 12, cooldown: 8, chance: 0.6 },  // 依据：诱导声"通常伴有白噪音"
   }),
+  // 打坐在叉车上的人（返修 FE1R · repair-r1：以前够不到坐车的人，叉车成了安全屋）：扑起来、身子最前面那一点贴到司机近侧肩膀外侧（_archetypes.js seatLeap），
+  // 扑的时候两条前腿往后收。攻击距离、扣血、出手时机不变
+  seatStrike: { kind: 'leap', reach: 1.6, tuck: { legFL: [-2.2, 0, 0], legFR: [-2.2, 0, 0] } },   // 前腿整条往后折到肚子底下（返修 FE1R · repair-r2：趴上发动机盖时前腿不伸进座椅、司机身上）
   anim: {
     gait: 'quad',
     twitch: 0.08,   // 非设定：选中版本没写这个细节，纯粹为了在画面上多一点"电线颤动"的识别度，注明非依据描述
@@ -100,7 +103,9 @@ A.register({
           { p: 'chest', from: [-0.14, d.bodyY + d.girth * 0.3, d.chestZ - 0.1], dir: [-0.7, -0.3, -0.8] },
           { p: 'hips', from: [0, d.bodyY + d.girth * 0.7, d.hipZ], dir: [0.2, 1, 0.4] },
         ];
-        wires.forEach((w, i) => b.chain('wire' + i, w.p, w.from, w.dir, 3, 0.32, 0.022, 0.004, 'fur', 5));
+        // 返修 FE1R · repair-r6（主会话 M1）：裸线写死的 5 棱换成 A.roundSeg 按屏幕大小算（咆哮者扑上来，身前的线离司机近，按上臂那一档每米 700 px）
+        const q = BR.game && BR.game.settings && BR.game.settings.quality === 'low' ? 'low' : 'high';
+        wires.forEach((w, i) => b.chain('wire' + i, w.p, w.from, w.dir, 3, 0.32, 0.022, 0.004, 'fur', A.roundSeg(0.022, 5, q, q === 'low' ? 5 : 8, 12, 'arm')));
       },
     }), { label: 'growler' });
   },

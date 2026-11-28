@@ -94,8 +94,11 @@ A.register({
       // 依据："红褐色干燥皮肤"——身体/头部取红褐色；glow 槽位（眼球）取苍白的巩膜色，见下方 look 覆盖为非发光
       look: { body: 'skin', head: 'skin', glow: 'lambert' },
       // 依据：look.glow 显式覆盖成 'lambert'（不发光）——原文只说眼睛"疯狂转动"，没说会发光，不能想当然加发光效果
-      key: 'wretch_v3',   // extend 里的形状 / tint 变了就换键：几何缓存按键取，不换会拿到旧的腰带
+      key: 'wretch_v5',   // extend 里的形状 / tint 变了就换键：几何缓存按键取，不换会拿到旧的腰带
+      // v4 → v5（返修 FE1R · repair-r7，M1 检查）：脓疱高画质下限 [14, 8]（以前 [12, 8]，驾驶座看扣血那一帧 0.995 px，贴着上限）
+      // v3 → v4（返修 FE1R · repair-r6，主会话 M1）：眼球、脓疱、衣领写死的段数换成 A.roundSeg 按屏幕大小算（悲尸会打坐车的人：眼球按头那一档每米 800 px）
       extend(b, d) {
+        const q = BR.game && BR.game.settings && BR.game.settings.quality === 'low' ? 'low' : 'high', RS = A.roundSeg;
         // 依据："第三阶段眼睛疯狂转动"——独立骨骼便于旋转动画（见上方 anim.onFrame）
         // RigBuilder 里 sphere/box 的位置是模型空间绝对坐标（原点在脚下），不是相对骨骼的偏移：
         // 原来写 [0,0,0] 把眼球放到了脚底，第三阶段绕头部骨骼支点自转时就在约 1.6 m 半径上甩到身体两侧（出图包围盒宽 3.35 m）。
@@ -103,18 +106,18 @@ A.register({
         const EYE_L = [-d.headR * 0.35, d.headY + d.headR * 0.1, -d.headR * 0.85];
         const EYE_R = [d.headR * 0.35, d.headY + d.headR * 0.1, -d.headR * 0.85];
         b.bone('eyeL', 'head', EYE_L);
-        b.sphere('eyeL', 'glow', d.headR * 0.16, EYE_L);
+        b.sphere('eyeL', 'glow', d.headR * 0.16, EYE_L, null, RS(d.headR * 0.16, [10, 8], q, [10, 6], [24, 12], 'head'));
         b.bone('eyeR', 'head', EYE_R);
-        b.sphere('eyeR', 'glow', d.headR * 0.16, EYE_R);
+        b.sphere('eyeR', 'glow', d.headR * 0.16, EYE_R, null, RS(d.headR * 0.16, [10, 8], q, [10, 6], [24, 12], 'head'));
         // 依据："覆盖孔洞和脓疱"——躯干上加两个凸起的脓疱，颜色沿用 body 材质（没有单独的脓疱颜色描述）
-        b.sphere('spine', 'body', 0.05, [0.12, d.shoulderY * 0.6, 0.1]);
-        b.sphere('spine', 'body', 0.045, [-0.1, d.shoulderY * 0.75, -0.08]);
+        b.sphere('spine', 'body', 0.05, [0.12, d.shoulderY * 0.6, 0.1], null, RS(0.05, [10, 8], q, q === 'low' ? [10, 6] : [14, 8], [24, 12]));
+        b.sphere('spine', 'body', 0.045, [-0.1, d.shoulderY * 0.75, -0.08], null, RS(0.045, [10, 8], q, q === 'low' ? [10, 6] : [14, 8], [24, 12]));
         // 依据："常保留衣服等人类遗物"——脖颈根部一圈撕烂的衣领、腰间一圈残破的腰带，用 tint 在同一个
         // body 材质槽位里标出比裸露皮肤更灰冷/更暗黄的破布色，不新增材质槽位、不增加 draw call
         // （ENGINE_PLAN M1 回填）。领口没有直接沿用人形骨架公共衣着细节的领口高度（那个高度贴着躯干
         // 锥体收窄前的位置，半径比躯干本身小一圈，会被整个吞进躯干里看不见——用 preview 出图实测过），
         // 改放在躯干收到肩线以上、脖子外露的一小段，半径比脖子粗，才会露出来
-        b.limb('spine', 'body', [0, d.shoulderY + 0.05 * d.H, 0], [0, d.shoulderY + 0.03 * d.H, 0], 0.045, 0.055, 8, undefined,
+        b.limb('spine', 'body', [0, d.shoulderY + 0.05 * d.H, 0], [0, d.shoulderY + 0.03 * d.H, 0], 0.045, 0.055, RS(0.055, 8, q, 8, 20), undefined,
           { tint: [0.72, 1.15, 1.05] });
         // 腰带用方箍贴着人形的骨盆方块（humanoid 里尺寸 [0.19·H·th, 0.09·H, 0.11·H·th]、中心 hipY + 0.02·H，th = 1 − 0.45·thin，
         // 这里的 0.75 就是上面的 thin），四周只放出 6 mm。不用圆台：骨盆是扁方块，能包住它的圆台前后会凸出去一大截——
@@ -145,6 +148,8 @@ A.register({
   attack: ATTACK,
   sounds: SOUNDS,
   infection: CYCLE,   // 同标准型：畸形肉块变体挠到人一样会让人变成（标准型）悲尸
+  // 打坐在叉车上的人（返修 FE1R · repair-r1：以前够不到坐车的人，叉车成了安全屋）：整团扑起来，贴到司机近侧肩膀外侧（_archetypes.js seatLeap）。攻击距离、扣血、出手时机、感染不变
+  seatStrike: { kind: 'leap', reach: 1.6 },
   brain: A.stalker({ patrol: 'wander', patrolRadius: 10, onAttack: scratch }),
   // 依据：这是"变异常见"里提到的一种罕见变体，不是蜂巢群体的常态个体，用单体追猎者骨架而不是群猎
   anim: {
@@ -161,13 +166,19 @@ A.register({
     },
   },
   build(ctx) {
-    const rig = A.parts.rig('wretch_lump_v2', b => {
+    // v2 → v3（返修 FE1R · repair-r6，主会话 M1）：肉团、眼球写死的 [10, 8] 换成 A.roundSeg 按屏幕大小算。整团扑到司机肩膀上，驾驶座看扣血那一帧
+    // 肉团半径 0.28 m 有 340 px（每米 1200 px）、侧面一颗眼球 87 px —— 按伸过来那一档（每米 1000 px）算，肉团至少 44 段、眼球至少 22 段（弦高 ≤1 px）。
+    // 段数分画质，缓存键跟着分（custom 骨架的键里没有画质）。低画质照旧 [10, 8]：肉团改圆以后（[24, 12]、[32, 16] 都试过）扑到发动机盖上那一下
+    // 按顶点算的落点会压进发动机盖 1.3–1.7 cm、趴在上面站不稳（tests/infection.mjs k 组低画质；高画质 [44, 22] 照样过），没调落点算法，低画质先不改（方案 risks）
+    const q = BR.game && BR.game.settings && BR.game.settings.quality === 'low' ? 'low' : 'high', RS = A.roundSeg;
+    // v3 → v4（返修 FE1R · repair-r7，M1 检查：infection k 组从车后扑上来那一下，肉团投影半径 534 px，[44, 22] 是 1.36 px）：高画质肉团下限 [54, 27]、眼球 [24, 12]
+    const rig = A.parts.rig('wretch_lump_v4' + (q === 'low' ? '_low' : ''), b => {
       // RigBuilder 的位置参数都是模型空间绝对坐标（原点在脚下）：原来核心球放在 y=0 一半埋进地里，眼球放在原点、
       // 绕各自骨骼支点自转时散落到肉块周围的地上（验收出图"眼球和牙散落在旁边地上"）。统一以核心球心 C 为基准摆放
       const C = [0, 0.28, 0];
       const on = (p) => [C[0] + p[0], C[1] + p[1], C[2] + p[2]];
       b.bone('core', null, C);
-      b.sphere('core', 'body', 0.28, C, [1, 0.85, 1], [10, 8]);
+      b.sphere('core', 'body', 0.28, C, [1, 0.85, 1], q === 'low' ? [10, 8] : RS(0.28, [10, 8], q, [54, 27], [56, 28], 'hand'));
       // 依据：团块状主体，压扁一点更像一坨肉团而不是规整的球
       const eyeSpots = [
         [0.18, 0.08, 0.2], [-0.2, 0.05, 0.18], [0.05, 0.22, -0.22],
@@ -175,7 +186,7 @@ A.register({
       ];
       eyeSpots.forEach((p, i) => {
         b.bone('eye' + i, 'core', on(p));
-        b.sphere('eye' + i, 'glow', 0.045 + (i % 2) * 0.015, on(p));
+        b.sphere('eye' + i, 'glow', 0.045 + (i % 2) * 0.015, on(p), null, q === 'low' ? [10, 8] : RS(0.045 + (i % 2) * 0.015, [10, 8], q, [24, 12], [28, 14], 'hand'));
       });
       // 依据："几乎全由眼球和口器组成"——散布六颗大小不一的眼球
       // glowFace 的 smileWidth 是米制绝对值（不是 width 的倍数），原来 1.1/1.0 让两排牙横穿出肉块一米多；按核心球直径收窄

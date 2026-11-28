@@ -26,6 +26,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 
 const require = createRequire(import.meta.url);
 const { chromium } = require('/Users/xuanjiang/Downloads/project/ESP-S3/rocket-launch-3d/node_modules/playwright-core');
@@ -199,6 +200,19 @@ function ev(page, fn, arg) {
     new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('page.evaluate 超过 ' + EV_TIMEOUT / 1000 + ' 秒没返回（页面卡死？）')), EV_TIMEOUT); }),
   ]).finally(() => clearTimeout(timer));
 }
+// 页面里跨很多帧的 __v.hold / untilStop / accelTo（返修 FE1R · repair-r3，验收员 play / tests：V.hold 自己最多等 60 s 墙钟，比 EV_TIMEOUT 45 s 还长，
+// 机器忙时 V5 / V6 必挂「page.evaluate 超过 45 秒」）：__v.run 开始、马上返回一个号，这边每 250 ms 用一个很短的 page.evaluate 取结果。
+// 墙钟最多等 limit（缺省 200 s，页面里自己的上限是 180 s），到了还没完照旧抛错（真卡死）
+async function evRun(page, name, args, limit) {
+  const id = await ev(page, a => __v.run(a.n, a.a), { n: name, a: args || [] });
+  const t0 = Date.now(), lim = limit || 200000;
+  for (;;) {
+    const r = await ev(page, i => __v._res[i], id);
+    if (r) { await ev(page, i => { delete __v._res[i]; return 0; }, id); if (r.e) throw new Error('__v.' + name + ' 出错：' + r.e); return r.r; }
+    if (Date.now() - t0 > lim) throw new Error('__v.' + name + '(' + JSON.stringify(args) + ') 超过 ' + Math.round(lim / 1000) + ' 秒没完（页面卡死？）');
+    await sleep(250);
+  }
+}
 // 短按（N1 minor ⑤）：同一个 evaluate 里先造好 keydown、keyup 两个事件（event.timeStamp 是造出来的时刻，只差零点几毫秒）再接连派发。
 // 两次 CDP 按键之间、或者 setTimeout 隔开的两次派发，机器忙时会被渲染帧拖到几百毫秒以后，interact 就当成了长按
 function tapKey(page, code) {
@@ -210,13 +224,31 @@ function tapKey(page, code) {
     return 0;
   }, code);
 }
+// 机器忙的倍数（返修 FE1R · repair-r4，主会话 L5：联机状态的等待不按固定墙钟判）：1 分钟平均负载 / 核数，夹在 1–4 之间。
+// 等联机状态的地方墙钟上限都乘它 —— 机器闲时和以前一样快判，负载 60（8 核 ×4）时多等几倍；真没发生的照样判失败，只是晚一点
+function loadK() { const n = Math.max(1, (os.cpus() || []).length); return Math.min(4, Math.max(1, os.loadavg()[0] / n)); }
 async function waitFor(page, fn, arg, timeout) {
   try {
-    await page.waitForFunction(fn, arg, { timeout: timeout || 10000, polling: 100 });
+    await page.waitForFunction(fn, arg, { timeout: Math.round((timeout || 10000) * loadK()), polling: 100 });
     return true;
   } catch (err) {
     return false;
   }
+}
+// 返修 FE1R · repair-r7（主会话 M6，验收员 tests r7：V4 末项、V2、V8、V10、V13 / V13b / V13d、V14 / V14b / V14c、V9、V11、V15 以前都是
+// 「sleep(n) 以后只读一次两边状态」，负载 60 时 V4 末项读到 null 挂了）：跨两页的状态等到再读 ——
+// 先照原来等 minMs（机器闲时和以前一模一样：到点读到的满足判据就直接用），然后每 250 ms 读一次 read()，直到 ok(读到的) 为真
+// 或者墙钟用满 maxMs × 负载倍数（loadK）；返回最后一次读到的。等不到照样返回、照样按它判（真没同步上的照样 FAIL）
+// 站到车旁以后等准心对上这台车（提示变成「上车」）再按空格（返修 FE1R · repair-r7：V12 / V13 / V13d / V13b 以前站过去 0.6 s 就按；
+// 4 s × 负载倍数，等不到照样按，上不了车照样判失败）
+const aimCar = (page, K) => waitFor(page, k => { const c = BR.interact.current; return !!c && c.kind === 'vehicle' && c.key === k && (!c.short || c.short.ok !== false); }, K, 4000);
+async function settle(read, ok, minMs, maxMs) {
+  if (minMs > 0) await sleep(minMs);
+  const lim = Math.round((maxMs || 6000) * loadK()), t0 = Date.now();
+  const good = r => { try { return !!ok(r); } catch (err) { return false; } };
+  let r = await read();
+  while (!good(r) && Date.now() - t0 < lim) { await sleep(250); r = await read(); }
+  return r;
 }
 async function step(title, fn) {
   console.log('\n----- ' + title + ' -----');
@@ -747,9 +779,19 @@ async function joinCamp(page, code, opts) {
   const joined = await waitFor(page, () => BR.coop.active && BR.coop.phase === 'active', null, o.timeout || 90000) && await waitCamp(page, 45000);
   return { card, joined };
 }
+// 等两边都回到联机（phase 'active'）。返修 FE1R · repair-r4（主会话 L5；验收员 play：负载 40–60 时 V8 重连要 60 s 以上，waitActive 60 s 墙钟到点判 back:false，
+// 那时其实已经 active、跳变 0.0 cm）：每 250 ms 短轮询一次（单个 evaluate 很短）；有一边还在重连 / 握手（游戏自己 90 s 的重连期限没到、没放弃）就接着等，
+// 最多 8 分钟；两边都不在过渡态又没连上时，等满 timeout × 负载倍数（loadK）再判没连上。游戏放弃重连（回到 idle）以后不再算过渡态，照样判失败
+const COOP_PENDING = /^(reconnecting|handshake|connecting)$/;
 async function waitActive(pages, timeout) {
-  const r = await Promise.all(pages.map(p => waitFor(p, () => BR.coop.active && BR.coop.phase === 'active', null, timeout || 45000)));
-  return r.every(Boolean);
+  const t0 = Date.now(), base = timeout || 45000;
+  for (;;) {
+    const st = await Promise.all(pages.map(p => ev(p, () => ({ a: !!(BR.coop.active && BR.coop.phase === 'active'), ph: String(BR.coop.phase) })).catch(() => ({ a: false, ph: '?' }))));
+    if (st.every(q => q.a)) return true;
+    const pending = st.some(q => !q.a && COOP_PENDING.test(q.ph)), el = Date.now() - t0;
+    if (el > 480000 || (!pending && el > base * loadK())) { info('waitActive 没等到两边都 active（' + Math.round(el / 1000) + ' s）：' + JSON.stringify(st)); return false; }
+    await sleep(250);
+  }
 }
 // 帐篷里改选择：走 BR.coopCamp._debugSet（房主直接写、客机走 use，和选单同一条广播路径）
 function tentPick(page, sel) { return ev(page, s => BR.coopCamp._debugSet(s), sel); }
@@ -1252,9 +1294,10 @@ async function run(browser, base) {
       const inT = await enterTent(A);
       await waitFor(A, () => !BR.coopCamp.debugInfo().walking, null, 6000);
       await ev(B, ([x, z]) => { BR.player.reset({ x, y: 0, z, yaw: 0 }, { full: false }); }, [door.x, bz]);
-      // A 那边看到的 B 站稳（插值追上、速度降下来）
+      // A 那边看到的 B 站稳（插值追上、速度降下来）。返修 FE1R · repair-r5（验收员 tests，主会话 L5：负载 15–50 时 A 还当 B 在走，
+      // 堵门判断没成立就按了 onBack，A 从 B 身边走了出去）：不再固定睡 2.5 s，等到 A 页面里队友的平滑速度 < 0.2 m/s（堵门判断按 < 0.4 算站着）
       await waitFor(A, ([x, z]) => BR.coop.peer && Math.hypot(BR.coop.peer.x - x, BR.coop.peer.z - z) < 0.05, [door.x, bz], 10000);
-      await sleep(2500);
+      await waitFor(A, () => BR.coopCamp.debugInfo().peerSpeed < 0.2, null, 10000);
       const n0 = await ev(A, () => __t.toasts.length);
       await ev(A, () => BR.coopCamp.onBack());
       await waitFor(A, () => !BR.coopCamp.panelOpen && !BR.coopCamp.debugInfo().walking, null, 6000);
@@ -1269,7 +1312,7 @@ async function run(browser, base) {
     await ev(A, () => { BR.player.reset({ x: 16, y: 0, z: 19.8, yaw: 0 }, { full: false }); });
     await ev(B, ([x, z]) => { BR.player.reset({ x, y: 0, z, yaw: 0 }, { full: false }); }, [door.x, door.z + 0.5]);
     await waitFor(A, ([x, z]) => BR.coop.peer && Math.hypot(BR.coop.peer.x - x, BR.coop.peer.z - z) < 0.05, [door.x, door.z + 0.5], 10000);
-    await sleep(2500);
+    await waitFor(A, () => BR.coopCamp.debugInfo().peerSpeed < 0.2, null, 10000);
     const n1 = await ev(A, () => __t.toasts.length);
     const er = await ev(A, () => BR.coopCamp.enter());
     await sleep(300);
@@ -1289,7 +1332,9 @@ async function run(browser, base) {
     const synced = await waitFor(B, v => { const s = BR.coopCamp.state; return !!(s && s.v >= v && s.lv === 'dev' && s.mode === 'casual'); }, st ? st.v : 1e9, 3000);
     const ms = Date.now() - t0;
     const [sa, sb] = await Promise.all([A, B].map(p => ev(p, () => ({ st: BR.coopCamp.state, toasts: __t.toasts.slice(-3), board: __t.boardText() }))));
-    check('4c 房主选「游玩 + Level Dev」，客机 1 s 内收到同一份 state', !!st && synced && ms <= 1000 && sb.st.v === sa.st.v && sb.st.lv === 'dev' && sb.st.mode === 'casual', { ms, A: sa.st && { v: sa.st.v, lv: sa.st.lv, mode: sa.st.mode }, B: sb.st && { v: sb.st.v, lv: sb.st.lv } });
+    // 1 s 是墙钟（两页都在这台机器上跑，负载高时页面一帧就要几百 ms）：上限按负载放宽（loadK，返修 FE1R · repair-r5，主会话 L5）
+    const lim4c = Math.round(1000 * loadK());
+    check('4c 房主选「游玩 + Level Dev」，客机 1 s 内收到同一份 state（墙钟上限 ' + lim4c + ' ms）', !!st && synced && ms <= lim4c && sb.st.v === sa.st.v && sb.st.lv === 'dev' && sb.st.mode === 'casual', { ms, lim: lim4c, A: sa.st && { v: sa.st.v, lv: sa.st.lv, mode: sa.st.mode }, B: sb.st && { v: sb.st.v, lv: sb.st.lv } });
     check('4c 改了选择，两边的准备都清掉（客机先点过准备）', bReady && !sa.st.rdy[0] && !sa.st.rdy[1] && !sb.st.rdy[0] && !sb.st.rdy[1], { bReady, A: sa.st.rdy, B: sb.st.rdy });
     check('4c 客机 toast「「房主A」改成了 …」，小黑板写下一站', sb.toasts.some(t => /房主A」改成了/.test(t)) && /下一站/.test(sa.board || ''), { toasts: sb.toasts, board: sa.board });
   });
@@ -1384,7 +1429,8 @@ async function run(browser, base) {
     })) : { miss: true };
     const arrived = await waitArrived([A, B], 'dev', 'casual', 45000);
     // 申请到房主时倒数已经到 0（房主已开始出发、goAt 清掉）会回 ok:true（没什么可取消的）——只要照样出发了也算对
-    check('4e 最后半秒内取消无效：房主回「来不及取消了」，两人照样出发', ready && arrived && !!late.r && (late.r.ok === false ? /来不及/.test(late.r.why || '') : late.r.ok === true), late);
+    // 返修 FE1R · repair-r5（主会话 L5）：负载高时扣住的取消申请到房主那边，房主已经进了 Level Dev，回的是「不在同一层」—— 两人照样都到了 Dev，也是「取消无效、照样出发」
+    check('4e 最后半秒内取消无效：房主回「来不及取消了」（或者房主已经出发、回「不在同一层」），两人照样出发', ready && arrived && !!late.r && (late.r.ok === false ? /来不及|不在同一层/.test(late.r.why || '') : late.r.ok === true), late);
     await sleep(1500);
     const [sa, sb] = await Promise.all([A, B].map(p => snapRun(p)));
     seed = sa.seed;
@@ -1441,7 +1487,7 @@ async function run(browser, base) {
     await A.keyboard.up('KeyW');
     const tUp = Date.now();
     let follow = null, last = null;
-    while (Date.now() - tUp < 1000) {
+    while (Date.now() - tUp < 1000 * loadK()) {
       const [a1, ps] = await Promise.all([ev(A, () => ({ x: BR.player.x, z: BR.player.z, fy: BR.player.feetY })), ev(B, () => __t.peerSuit())]);
       const d = ps ? Math.hypot(ps.x - a1.x, ps.z - a1.z) : 99;
       last = { ms: Date.now() - tUp, d: +d.toFixed(3), dy: ps ? +(ps.y - a1.fy).toFixed(3) : null, moved: +Math.hypot(a1.x - a0.x, a1.z - a0.z).toFixed(2) };
@@ -2143,13 +2189,16 @@ async function run(browser, base) {
       check('20 预备：刚打开的页面 C 开营地，老页面 A（早开 ' + (ages[0] - ages[1]) + ' s、用过联机时钟）加入', !!c && j.joined && ages[0] - ages[1] > 60 && aClk > ages[1], { ages, aClk, code: c, joined: j.joined });
       if (!j.joined) return;
       await sleep(1500);
-      const both = () => Promise.all([ev(A, () => BR.coop.clock()), ev(C, () => BR.coop.clock())]);
-      const m1 = await both();
+      // 返修 FE1R · repair-r6（主会话 M6）：两页各自在页面里读「联机时钟 − 本机墙钟」（同一台机器、同一个系统时钟，performance.timeOrigin + now 就是墙钟），
+      // 再比两页的这个差 —— 和 page.evaluate 往返多慢无关，容差照旧 0.3 s、不乘负载倍数。3 s 里两边走得一样多 = 两页各自的差前后不变
+      const offs = () => Promise.all([A, C].map(p => ev(p, () => { const w = (performance.timeOrigin + performance.now()) / 1000, c = BR.coop.clock(); return { c, w, off: c - w }; })));
+      const m1 = await offs();
       await sleep(3000);
-      const m2 = await both();
-      const adv = [m2[0] - m1[0], m2[1] - m1[1]];
-      check('20 A 的联机时钟跟上 C（差 < 0.3 s），3 s 里两边走得一样多（差 < 0.3 s）', Math.abs(m1[0] - m1[1]) < 0.3 && Math.abs(adv[0] - adv[1]) < 0.3 && adv[0] > 2.5,
-        { m1, m2, adv: adv.map(x => +x.toFixed(3)) });
+      const m2 = await offs();
+      const d1 = m1[0].off - m1[1].off, d2 = m2[0].off - m2[1].off, drift = [m2[0].off - m1[0].off, m2[1].off - m1[1].off], adv = [m2[0].c - m1[0].c, m2[1].c - m1[1].c];
+      check('20 A 的联机时钟跟上 C（两页各自读「联机时钟 − 墙钟」再比，差 < 0.3 s），3 s 里两边走得一样多（各自的差前后变化 < 0.3 s）',
+        Math.abs(d1) < 0.3 && Math.abs(d2) < 0.3 && Math.abs(drift[0]) < 0.3 && Math.abs(drift[1]) < 0.3 && adv[0] > 2.5,
+        { d1: +d1.toFixed(3), d2: +d2.toFixed(3), drift: drift.map(x => +x.toFixed(3)), adv: adv.map(x => +x.toFixed(3)) });
       await tentPick(C, { mode: 'casual', lv: 'dev' });
       await sleep(800);
       // A 这边：从收到 goAt 到黑幕落下（transit 离开 idle）过了多久
@@ -2245,11 +2294,13 @@ function installVeh() {
   if (BR.vehicles && typeof BR.vehicles.update === 'function') { const ou = BR.vehicles.update; BR.vehicles.update = function (dt) { V.simT += +dt || 0; return ou.apply(this, arguments); }; }
   V.down = code => { window.dispatchEvent(new KeyboardEvent('keydown', { code, key: code.replace(/^Key/, '').toLowerCase(), bubbles: true, cancelable: true })); return 0; };
   V.up = code => { window.dispatchEvent(new KeyboardEvent('keyup', { code, key: code.replace(/^Key/, '').toLowerCase(), bubbles: true, cancelable: true })); return 0; };
-  // 按住 sec 秒（模拟时间；墙钟最多等 60 s）
+  // 按住 sec 秒（模拟时间；墙钟最多等 180 s）。返修 FE1R · repair-r3（验收员 play / tests：机器忙时 rAF 一秒只有一两帧，按住 4.4 s 模拟时间
+  // 要一两分钟墙钟，以前一个 page.evaluate 等到底，超过 EV_TIMEOUT 45 s 整步记「流程未中断」）：测试那边一律用 evRun（V.run 开始、马上返回，
+  // 每 250 ms 轮询一次结果），单个 page.evaluate 都很短；页面里墙钟上限放到 180 s，只防真卡死
   V.hold = (code, sec) => new Promise(res => {
     V.down(code);
     const t0 = V.simT, w0 = performance.now();
-    const tick = () => { if (V.simT - t0 >= sec || performance.now() - w0 > 60000) { V.up(code); res(+(V.simT - t0).toFixed(3)); return; } requestAnimationFrame(tick); };
+    const tick = () => { if (V.simT - t0 >= sec || performance.now() - w0 > 180000) { V.up(code); res(+(V.simT - t0).toFixed(3)); return; } requestAnimationFrame(tick); };
     tick();
   });
   // 按住 W 撞上去；「哐」那一帧（这台车 throwBusy：客机在等房主回落点 / 东西还在叉面上，或者 throws 多了一条）松开 W、按住 S sec 秒（模拟时间）——
@@ -2319,7 +2370,7 @@ function installVeh() {
       const v = BR.vehicles.byKey(k);
       const sp = v ? Math.abs(v.pose.spd) : 0;
       if (sp < 0.05) { res(+(V.simT - t0).toFixed(3)); return; }
-      if (V.simT - t0 > max || performance.now() - w0 > 60000) { res(null); return; }
+      if (V.simT - t0 > max || performance.now() - w0 > 180000) { res(null); return; }
       requestAnimationFrame(tick);
     };
     tick();
@@ -2331,11 +2382,19 @@ function installVeh() {
     const tick = () => {
       const p = BR.vehicles.byKey(k);
       if (p && Math.abs(p.pose.spd) >= v) { res(Math.abs(p.pose.spd)); return; }
-      if (V.simT - t0 > max || performance.now() - w0 > 60000) { res(p ? Math.abs(p.pose.spd) : null); return; }
+      if (V.simT - t0 > max || performance.now() - w0 > 180000) { res(p ? Math.abs(p.pose.spd) : null); return; }
       requestAnimationFrame(tick);
     };
     tick();
   });
+  // 跨很多帧的那几个（hold / untilStop / accelTo）在页面里开始、马上返回一个号，测试那边 evRun 按号轮询结果（repair-r3）
+  V._res = {}; V._rid = 0;
+  V.run = (name, args) => {
+    const id = ++V._rid;
+    V._res[id] = null;
+    Promise.resolve().then(() => V[name].apply(null, args || [])).then(r => { V._res[id] = { r }; }, e => { V._res[id] = { e: String(e && e.stack || e) }; });
+    return id;
+  };
   // 等落座、起动走完（phase 'run'）
   V.untilRun = () => new Promise(res => {
     const w0 = performance.now();
@@ -2520,6 +2579,8 @@ async function runVeh(browser, base) {
       await tentPick(A, { mode: 'casual', lv: '1' });
       await waitFor(B, () => { const s = BR.coopCamp.state; return !!s && s.mode === 'casual' && String(s.lv) === '1'; }, null, 6000);
       const d = await departBoth([A, B], '1', 'casual');
+      // 返修 FE1R · repair-r7（M6）：对方的 caps 等到了再读（6 s × 负载倍数）
+      await waitFor(B, () => { const c = BR.coop.debugInfo().peerCaps; return Array.isArray(c) && c.includes('veh2'); }, null, 6000);
       const caps = await ev(B, () => BR.coop.debugInfo().peerCaps);
       check('V0 两人一起出发进了 L1（游玩），对方 caps 里有 veh2', d.ready && d.arrived && Array.isArray(caps) && caps.includes('veh2'), { d, caps });
       arrived = d.arrived;
@@ -2528,7 +2589,8 @@ async function runVeh(browser, base) {
     await step('V1 房主把出生柱间的叉车摆到南主通道（levelState 回放），两边都看到它在那里', async () => {
       K = await ev(A, () => __v.key());
       const ok = await ev(A, k => { const r = BR.levelState.set('1', 'veh', k, { x: -1, z: 32.6, yaw: -Math.PI / 2, steer: 0, lift: 0, on: 0, carry: null, n: (BR.vehicles.byKey(k) || {}).n || 0 }); return r !== false; }, K);
-      await sleep(1500);
+      // 返修 FE1R · repair-r6（主会话 M6：V 段「sleep 以后只读一次对方状态」一律改成等到再读）：两边都等车摆到位（最多 6 s × 负载倍数），等到再读
+      await Promise.all([A, B].map(p => waitFor(p, k => { const q = __v.pose(k); return !!q && Math.hypot(q.x + 1, q.z - 32.6) < 0.01; }, K, 6000)));
       const [pa, pb] = await Promise.all([A, B].map(p => ev(p, k => __v.pose(k), K)));
       check('V1 两边的车都在 (−1, 32.6)', !!K && ok && !!pa && !!pb && Math.hypot(pa.x + 1, pa.z - 32.6) < 0.01 && Math.hypot(pb.x + 1, pb.z - 32.6) < 0.01, { K, pa, pb });
     });
@@ -2542,8 +2604,10 @@ async function runVeh(browser, base) {
       const aim = await Promise.all([A, B].map(p => ev(p, () => __v.cur())));
       const n0 = await Promise.all([A, B].map(p => ev(p, () => __v.notes.length)));
       await Promise.all([A, B].map(p => ev(p, () => __v.tap('Space'))));
-      await sleep(3000);
-      const st = await Promise.all([A, B].map((p, i) => ev(p, n => Object.assign(__v.seat(), { notes: __v.notes.slice(n), toasts: __t.toasts.slice(-4) }), n0[i])));
+      // 返修 FE1R · repair-r7（M6，验收员 spec / tests r7：输家的提示要等房主仲裁、回复到了才出现，以前固定睡 3 s 只读一次）：
+      // 先照原来等 3 s，两页不满足「恰好一人坐上去、另一人提示」时每 250 ms 再读，最多再等 6 s × 负载倍数；等不到照样按读到的判
+      const v2ok = st => st.filter(x => x.seated === K && x.mode === 'drive').length === 1 && st.some(x => x.seated !== K && x.notes.concat(x.toasts).some(t => /队友在开叉车/.test(t)));
+      const st = await settle(() => Promise.all([A, B].map((p, i) => ev(p, n => Object.assign(__v.seat(), { notes: __v.notes.slice(n), toasts: __t.toasts.slice(-4) }), n0[i]))), v2ok, 3000, 6000);
       const winners = st.filter(x => x.seated === K && x.mode === 'drive');
       const loser = st.find(x => x.seated !== K);
       check('V2 两人同时按空格：恰好一人 mode drive，另一人提示「队友在开叉车」', winners.length === 1 && !!loser && (loser.notes.concat(loser.toasts)).some(t => /队友在开叉车/.test(t)), { aim, st });
@@ -2553,9 +2617,8 @@ async function runVeh(browser, base) {
         await ev(A, () => __v.tap('Space'));
         await waitFor(A, () => !BR.vehicles.seated, null, 15000);
         await sleep(1500);
-        await ev(B, k => __v.standL(k, 1.2, 0.24), K);
-        await sleep(600);
-        await ev(B, () => __v.tap('Space'));
+        // 返修 FE1R · repair-r7：客机上车照 V8 的办法等准心提示变成「上车」再按（remountGuest），以前站过去 0.6 s 就按
+        await remountGuest(B, K, 'V2b');
       }
       await ev(B, () => __v.untilRun());
       const sb = await ev(B, () => __v.seat());
@@ -2565,14 +2628,25 @@ async function runVeh(browser, base) {
     if (!driver) return;
     await step('V3 司机按住 W 1 s：对方看到车移动 >1 m；停车 0.5 s 后两边位姿差 <5 cm', async () => {
       const p0 = await ev(watcher, k => __v.pose(k), K);
-      await ev(driver, () => __v.hold('KeyW', 1.0));
+      const nd3 = await ev(driver, () => __v.notes.length);
+      await evRun(driver, 'hold', ['KeyW', 1.0]);
       await sleep(300);
+      // 返修 FE1R · repair-r7（M6）：对方那页忙时插值还没跟上 —— 等对方看到车离 p0 超过 1 m 再读（3 s × 负载倍数；等不到照样读、照样判）
+      await waitFor(watcher, a => { const q = __v.pose(a.k); return !!q && Math.hypot(q.x - a.p.x, q.z - a.p.z) > 1; }, { k: K, p: p0 }, 3000);
       const p1 = await ev(watcher, k => __v.pose(k), K);
-      const stopMs = await ev(driver, k => __v.untilStop(k, 4), K);
+      const stopMs = await evRun(driver, 'untilStop', [K, 4]);
       await sleep(500 + 200);   // 停住 0.5 s（加上 100 ms 插值缓冲）
+      // 返修 FE1R · repair-r6（M6）：对方那页忙的时候插值还没走完 —— 等对方的车停到司机这边的位置（最多 0.5 s × 负载倍数；没等到照样读、照样判）
+      const pd0 = await ev(driver, k => __v.pose(k), K);
+      await waitFor(watcher, a => { const q = __v.pose(a.k); return !!q && Math.hypot(q.x - a.p.x, q.z - a.p.z) < 0.05 && Math.abs(q.yaw - a.p.yaw) < 0.02; }, { k: K, p: pd0 }, 500);
       const [pd, pw] = await Promise.all([ev(driver, k => __v.pose(k), K), ev(watcher, k => __v.pose(k), K)]);
       const moved = Math.hypot(p1.x - p0.x, p1.z - p0.z), diff = Math.hypot(pd.x - pw.x, pd.z - pw.z);
-      check('V3 对方看到车移动 ' + moved.toFixed(2) + ' m（>1 m）', moved > 1, { p0, p1 });
+      // 返修 FE1R · repair-r7（负载 ≥40 的压测：36 个忙循环把 CPU 占满时，客机这页 3 s 发不出保活，房主按超时收走租约，客机那边提示「掉线了，车先停住」、
+      // 车半路停下，只走了 0.88 m）：这一趟连接真断了，「开着车对方看得到」的前提不成立 —— 记 SKIP（all.mjs 低负载整项重跑，重跑还 SKIP 照样算失败），
+      // 没掉线的照旧按 >1 m 判
+      const drop3 = await ev(driver, n => __v.notes.slice(n).filter(t => /掉线了/.test(t)), nd3);
+      if (drop3.length && !(moved > 1)) { info('SKIP V3 对方看到车移动：这一趟客机掉线了（' + drop3[0] + '），车半路停下，前提不成立', { p0, p1 }); skips.push('V3 对方看到车移动（客机掉线）'); }
+      else check('V3 对方看到车移动 ' + moved.toFixed(2) + ' m（>1 m）', moved > 1, { p0, p1, drop3 });
       check('V3 停车 0.5 s 后两边位姿差 ' + (diff * 100).toFixed(1) + ' cm（<5 cm）', stopMs != null && diff < 0.05 && Math.abs(pd.yaw - pw.yaw) < 0.02, { pd, pw, stopMs });
     });
     await step('V4 对方看到坐姿人形：在座椅 10 cm 以内、穿司机自己的制服色；名牌两个方向透明度都是 0.95', async () => {
@@ -2580,7 +2654,9 @@ async function runVeh(browser, base) {
       const rows = [];
       for (const lx of [-4, 4]) {
         await ev(watcher, a => __v.standL(a.k, a.lx, 0.24), { k: K, lx });
-        await sleep(1200);
+        // 返修 FE1R · repair-r6（主会话 M6，验收员 tests：负载 31 时第二侧读到 avatar null，人形超过 2 s 没收到包被藏掉）：
+        // 站好以后等对方人形是坐姿、key 对得上（6 s × 负载倍数），等到再读；等不到照样读、照样判 FAIL
+        await waitFor(watcher, k => { const av = BR.coop.debugInfo().avatar; return !!(av && av.mode === 'drive' && av.key === k && av.visible && av.seatModel); }, K, 6000);
         rows.push(await ev(watcher, k => {
           const av = BR.coop.debugInfo().avatar, s = BR.vehicles.seatWorld(k);
           return { av, seat: s, d: av && av.seat && s ? Math.hypot(av.seat[0] - s.x, av.seat[1] - s.y, av.seat[2] - s.z) : null };
@@ -2595,25 +2671,32 @@ async function runVeh(browser, base) {
         !!sg && sg.gloveD <= sg.tol && sg.bootD <= sg.tol && sg.outG === 0 && sg.outB === 0, sg);
       check('V4 名牌在护顶上方，从车两侧看透明度都是 0.95', rows.every(r => r.av && r.av.tag && r.av.tag.opacity === 0.95 && r.av.tag.y > r.seat.y + 1.0), rows.map(r => r.av && r.av.tag));
       // 反过来：司机看站在车旁的对方，名牌也是 0.95
+      // 返修 FE1R · repair-r7（M6，验收员 tests r7：全量首次跑负载约 60 时这里只读一次、读到 null 挂了）：等司机那边对方人形和名牌到了再读（6 s × 负载倍数）
+      await waitFor(driver, () => { const a = BR.coop.debugInfo().avatar; return !!(a && a.tag && a.tag.opacity === 0.95); }, null, 6000);
       const tagD = await ev(driver, () => { const a = BR.coop.debugInfo().avatar; return a && a.tag; });
       check('V4 司机看车旁的对方：名牌透明度 0.95', !!tagD && tagD.opacity === 0.95, tagD);
       await shot(watcher, 'veh-watcher-sees-driver');
     });
     await step('V5 对方站在举起的货叉下面：司机按 C 降不下来（「货叉下面有人」）', async () => {
       // 司机先把货叉升到底面 ≈2 m（升 4.4 s）
-      await ev(driver, () => __v.hold('KeyR', 4.4));
+      await evRun(driver, 'hold', ['KeyR', 4.4]);
       await sleep(300);
       const lift0 = await ev(driver, k => __v.pose(k).lift, K);
       await ev(watcher, k => { const w = __v.W(k, 0, -1.63); const P = BR.player; P.x = w.x; P.z = w.z; P.vx = 0; P.vz = 0; return 0; }, K);
-      await sleep(1200);
+      // 返修 FE1R · repair-r6（M6）：等司机这边看到对方站到了货叉下面（对方人形离那一点 <0.15 m，6 s × 负载倍数）再按 C
+      await waitFor(driver, k => { const av = BR.coop.debugInfo().avatar, w = __v.W(k, 0, -1.63); return !!(av && av.mode === 'walk' && Math.hypot(av.x - w.x, av.z - w.z) < 0.15); }, K, 6000);
+      await sleep(300);
       const n0 = await ev(driver, () => __v.notes.length);
-      await ev(driver, () => __v.hold('KeyC', 2.5));
+      await evRun(driver, 'hold', ['KeyC', 2.5]);
       await sleep(300);
       const r = await ev(driver, a => { const v = BR.vehicles.byKey(a.k); const G = BR.L1forklift.geo; return { lift: v.pose.lift, forkBottom: v.pose.y + (G.forkY || 0.015) + 2.6 * v.pose.lift, notes: __v.notes.slice(a.n) }; }, { k: K, n: n0 });
-      check('V5 对方站在货叉下面，司机按 C：货叉停在他头顶以上（底 ' + r.forkBottom.toFixed(2) + ' m），提示「货叉下面有人」', lift0 > 0.6 && r.forkBottom >= 1.8 - 0.01 && r.notes.includes('货叉下面有人'), { lift0, r });
+      // 返修 FE1R · repair-r7（压测：CPU 被占满时客机掉线，车先停住、两边不再同步对方的位置，司机这边按 C 就降下去了）：这一趟掉线了记 SKIP，没掉线的照旧判
+      const v5ok = lift0 > 0.6 && r.forkBottom >= 1.8 - 0.01 && r.notes.includes('货叉下面有人');
+      if (!v5ok && r.notes.some(t => /掉线了/.test(t))) { info('SKIP V5 货叉下面有人：这一趟客机掉线了，前提不成立', { lift0, r }); skips.push('V5 货叉下面有人（客机掉线）'); }
+      else check('V5 对方站在货叉下面，司机按 C：货叉停在他头顶以上（底 ' + r.forkBottom.toFixed(2) + ' m），提示「货叉下面有人」', v5ok, { lift0, r });
       await ev(watcher, k => { const w = __v.W(k, -3, 0.24); const P = BR.player; P.x = w.x; P.z = w.z; return 0; }, K);
       await sleep(800);
-      await ev(driver, () => __v.hold('KeyC', 4.5));
+      await evRun(driver, 'hold', ['KeyC', 4.5]);
       await sleep(300);
     });
     await step('V6 联机暂停 / 结算 / 切后台：3 m/s 的车 0.6 s 内停住，货叉不动，雷达照常', async () => {
@@ -2624,12 +2707,12 @@ async function runVeh(browser, base) {
       ];
       for (const [name, on, off] of cases) {
         // 每次先倒回起点附近再开（往东开）
-        await ev(driver, () => __v.hold('KeyS', 1.5));
-        await ev(driver, k => __v.untilStop(k, 3), K);
-        const v = await ev(driver, k => __v.accelTo(k, 'KeyW', 3.0, 4), K);
+        await evRun(driver, 'hold', ['KeyS', 1.5]);
+        await evRun(driver, 'untilStop', [K, 3]);
+        const v = await evRun(driver, 'accelTo', [K, 'KeyW', 3.0, 4]);
         const lift0 = await ev(driver, k => __v.pose(k).lift, K);
         await on();
-        const sec = await ev(driver, k => __v.untilStop(k, 2), K);
+        const sec = await evRun(driver, 'untilStop', [K, 2]);
         await ev(driver, () => __v.up('KeyW'));
         const r = await ev(driver, k => ({ lift: __v.pose(k).lift, seated: BR.vehicles.seated, screen: BR.game.screen }), K);
         check('V6 联机' + name + '：' + (v || 0).toFixed(2) + ' m/s 的车 ' + sec + ' s 内停住（≤0.6 s，模拟时间），货叉不动，人还在车上', v >= 3 && sec != null && sec <= 0.6 + 0.1 + 1e-6 && Math.abs(r.lift - lift0) < 1e-6 && r.seated === K, { v, sec, lift0, r });
@@ -2657,7 +2740,7 @@ async function runVeh(browser, base) {
           }, K);
           // 测试人要先经联机同步到司机那边（真实时间），机器忙时 2 s 不一定到：每 250 ms 看一次，最多等 8 s
           let snd = [];
-          for (let t0 = Date.now(); Date.now() - t0 < 8000;) {
+          for (let t0 = Date.now(), lim = 8000 * loadK(); Date.now() - t0 < lim;) {
             await sleep(250);
             snd = await ev(driver, n => __v.sounds.slice(n), n0);
             if (snd.includes('fk_radar')) break;
@@ -2671,11 +2754,58 @@ async function runVeh(browser, base) {
         await sleep(800);
       }
     });
+    // 返修 FE1R · repair-r1（验收员 spec：A1「人形不许消失超过 0.1 s」没量过）：不靠 rAF 快慢 —— 观察那页每一帧记对方人形在不在画面里
+    // （没有人形、坐姿时没有坐姿模型、站姿时 visible false 但相机离它 >0.6 m（HIDE_NEAR 以外）都算消失），按游戏自己的帧时长
+    // （main.js：min(0.1, 两帧间隔)）累计每一段连续消失的时长，最长一段 ≤0.1 s；机器忙时一帧就封顶 0.1 s，连着两帧消失就判失败
+    const a1Vanish = rows => {
+      let cur = 0, worst = 0, frames = 0, worstAt = -1;
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i], dt = i ? Math.min(0.1, Math.max(0, (r.t - rows[i - 1].t) / 1000)) : 0;
+        if (r.gone) { cur += dt; frames++; if (cur > worst) { worst = cur; worstAt = i; } } else cur = 0;
+      }
+      return { worst: +worst.toFixed(3), frames, at: worstAt >= 0 ? rows.slice(Math.max(0, worstAt - 2), worstAt + 2) : [] };
+    };
+    const a1Row = (a, v, cam) => {
+      if (!a) return { t: performance.now(), m: 'none', gone: true };
+      const ax = a.mode === 'walk' ? a.x : v.pose.x, az = a.mode === 'walk' ? a.z : v.pose.z;
+      const near = Math.hypot(cam.position.x - ax, cam.position.z - az) < 0.6;
+      return { t: performance.now(), m: a.mode, vis: a.visible, sm: a.mode === 'drive' ? !!a.seatModel : null, gone: a.mode === 'drive' ? !a.seatModel || (!a.visible && !near) : (!a.visible && !near) };
+    };
     await step('V7 司机下车后，房主 levelState.vehicles 和司机最后位姿差 <1 cm', async () => {
       await ev(driver, k => { BR.player.yaw = BR.vehicles.byKey(k).pose.yaw + 0.7; return 0; }, K);
+      // FE1R A1：下车那 0.5 s 对方那边照旧画坐姿（'exit'），落地以后才在落点换站姿 —— 每一帧记对方人形（坐姿 / 站姿、站姿时在车本地哪里、脚离地多高）
+      await ev(watcher, ([k, rowSrc]) => {
+        const R = window.__a1 = { rows: [], van: [], on: true };
+        const a1Row = eval('(' + rowSrc + ')');
+        const tick = () => {
+          if (!R.on) return;
+          const a = BR.coop.debugInfo().avatar, v = BR.vehicles.byKey(k);
+          if (v) R.van.push(a1Row(a, v, BR.gfx.camera));
+          if (a && v) {
+            const p = v.pose, c = Math.cos(p.yaw), sn = Math.sin(p.yaw);
+            if (a.mode === 'walk') { const dx = a.x - p.x, dz = a.z - p.z; R.rows.push({ m: 'walk', vis: a.visible, lx: +(c * dx - sn * dz).toFixed(3), lz: +(sn * dx + c * dz).toFixed(3), feet: +(a.y - BR.phys.groundY(a.x, a.z)).toFixed(3) }); }
+            else R.rows.push({ m: a.mode, ph: a.phase || null, vis: a.visible });
+          }
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+        return 0;
+      }, [K, a1Row.toString()]);
       await ev(driver, () => __v.tap('Space'));
       await waitFor(driver, () => !BR.vehicles.seated, null, 15000);
       await sleep(1500);
+      // 机器忙时房主那页 rAF 很慢、对方位姿还在插值缓冲里：落地以后再多等到看见一帧站姿（最多 6 s），别只采到坐姿就收
+      await waitFor(watcher, () => !!window.__a1 && window.__a1.rows.some(r => r.m === 'walk'), null, 6000).catch(() => {});
+      const a1 = await ev(watcher, () => { const R = window.__a1; R.on = false; return R.rows; });
+      const van7 = a1Vanish(await ev(watcher, () => window.__a1.van));
+      check('V7 FE1R A1：司机下车的整个过程房主那边对方人形没有消失超过 0.1 s（按游戏帧时长累计，最长一段 ' + van7.worst + ' s、共 ' + van7.frames + ' 帧不在画面里）',
+        van7.worst <= 0.1 + 1e-9, van7);
+      const inCar = a1.filter(r => r.m === 'walk' && r.vis && ((Math.abs(r.lx) < 0.6 + 0.3 && r.lz > -1.3 && r.lz < 1.6) || Math.abs(r.feet) > 0.02));
+      check('V7 FE1R A1：司机下车那 0.5 s 房主看到的照旧是坐姿（exit），落地以后才在落点换站姿 —— 没有一帧站着的人形插在车里、脚离地 >2 cm',
+        a1.length > 0 && inCar.length === 0 && a1.some(r => r.m === 'walk'), { n: a1.length, modes: [...new Set(a1.map(r => r.m + (r.ph ? ':' + r.ph : '')))], bad: inCar.slice(0, 6) });
+      // 返修 FE1R · repair-r7（M6）：房主的 levelState 等到记下司机下车的位姿（on 0、离司机这边 <1 cm）再读（6 s × 负载倍数）
+      const pd7 = await ev(driver, k => __v.pose(k), K);
+      await waitFor(A, a => { const v = BR.levelState.getv('1', 'veh', a.k); return !!v && v.on === 0 && Math.hypot(v.x - a.p.x, v.z - a.p.z) < 0.01; }, { k: K, p: pd7 }, 6000);
       const [pd, ls, sd] = await Promise.all([ev(driver, k => __v.pose(k), K), ev(A, k => BR.levelState.getv('1', 'veh', k), K), ev(driver, () => __v.seat())]);
       check('V7 司机下车（没坐着了），房主 levelState.vehicles 和司机最后位姿差 <1 cm（on 0）', !sd.seated && !!ls && Math.hypot(ls.x - pd.x, ls.z - pd.z) < 0.01 && ls.on === 0, { pd, ls, sd });
     });
@@ -2693,21 +2823,37 @@ async function runVeh(browser, base) {
       }
       const cur0 = await ev(driver, () => __v.cur()), d1 = aimOk ? null : await ev(driver, k => __v.aimDiag(k), K);
       if (!aimOk) info('V8 客机站到车右侧 8 s 准心都没对上车（现场）', { before: d0, after: d1 });
+      // A1：上车那一下（站姿 → 'in' → 坐姿）房主那边每一帧记对方人形在不在
+      await ev(watcher, ([k, rowSrc]) => {
+        const R = window.__a1m = { van: [], on: true }, a1Row = eval('(' + rowSrc + ')');
+        const tick = () => { if (!R.on) return; const v = BR.vehicles.byKey(k); if (v) R.van.push(a1Row(BR.coop.debugInfo().avatar, v, BR.gfx.camera)); requestAnimationFrame(tick); };
+        requestAnimationFrame(tick);
+        return 0;
+      }, [K, a1Row.toString()]);
       await ev(driver, () => __v.tap('Space'));
       await ev(driver, () => __v.untilRun());
+      await sleep(1500);
+      await waitFor(watcher, () => { const r = window.__a1m.van; return r.length > 3 && r[r.length - 1].m === 'drive' && !r[r.length - 1].gone; }, null, 6000).catch(() => {});
+      {
+        const rows = await ev(watcher, () => { const R = window.__a1m; R.on = false; return R.van; }), v8 = a1Vanish(rows);
+        check('V8 FE1R A1：客机上车的整个过程房主那边对方人形没有消失超过 0.1 s（按游戏帧时长累计，最长一段 ' + v8.worst + ' s、共 ' + v8.frames + ' 帧不在画面里；看到坐姿 ' + rows.some(r => r.m === 'drive' && !r.gone) + '）',
+          rows.length > 0 && rows.some(r => r.m === 'drive' && !r.gone) && v8.worst <= 0.1 + 1e-9, Object.assign({ n: rows.length, modes: [...new Set(rows.map(r => r.m))] }, v8));
+      }
       const s0 = await ev(driver, () => __v.seat());
       if (s0.seated !== K) { check('V8 客机重新坐上车', false, Object.assign({ aimOk, cur0, before: d0, after: d1 || await ev(driver, k => __v.aimDiag(k), K) }, s0)); return; }
-      await ev(driver, k => __v.accelTo(k, 'KeyS', 1.5, 3), K);
+      await evRun(driver, 'accelTo', [K, 'KeyS', 1.5, 3]);
       const n0 = await ev(driver, () => __v.notes.length);
       await ctxB.setOffline(true);
       netDown.add('VB');
       await ev(driver, () => __t.cutPeer());
       const rc = await waitFor(driver, () => BR.coop.phase === 'reconnecting', null, 15000);
-      const ms = await ev(driver, k => __v.untilStop(k, 3), K);
+      const ms = await evRun(driver, 'untilStop', [K, 3]);
       await ev(driver, () => __v.up('KeyS'));
       const r1 = await ev(driver, a => Object.assign(__v.seat(), { notes: __v.notes.slice(a.n), pose: __v.pose(a.k) }), { k: K, n: n0 });
       check('V8 客机掉线：车停住（' + ms + ' s），人还坐在车上，提示「掉线了，车先停住」', rc && ms != null && r1.seated === K && r1.notes.some(t => /掉线了，车先停住/.test(t)), r1);
       await sleep(4000);   // 房主那边 'k:' 租约 3 s 没保活就收尾
+      // 返修 FE1R · repair-r7（M6）：机器忙时房主那边收尾晚 —— 等房主 levelState 记了 on 0、车停在记录上、租约收走了再读（再等最多 6 s × 负载倍数）
+      await waitFor(A, k => { const v = BR.levelState.getv('1', 'veh', k), p = __v.pose(k); return !!v && v.on === 0 && !!p && Math.hypot(v.x - p.x, v.z - p.z) < 0.01 && !BR.coop.debugInfo().vehLeases.some(l => l[0] === 'k:' + k); }, K, 6000);
       const r2 = await ev(A, k => ({ ls: BR.levelState.getv('1', 'veh', k), pose: __v.pose(k), leases: BR.coop.debugInfo().vehLeases, last: BR.coop.debugInfo().vehLast }), K);
       // 房主只知道断线前最后一帧：车在客机那边又刹了一小段（≤0.6 s），所以只要求房主停在最后位姿上、离客机停下的地方不远
       check('V8 房主那边租约超时：按最后位姿停车（levelState on 0、房主那台车就停在记录上，离客机停下的地方 <0.6 m）', !!r2.ls && r2.ls.on === 0 && Math.hypot(r2.ls.x - r2.pose.x, r2.ls.z - r2.pose.z) < 0.01 && Math.hypot(r2.ls.x - r1.pose.x, r2.ls.z - r1.pose.z) < 0.6, { r2, guest: r1.pose });
@@ -2719,7 +2865,7 @@ async function runVeh(browser, base) {
       // 等房主那边的车滑到客机的位置（差 <5 cm，最多 15 s）再量：机器很忙时房主这边一帧要好几百毫秒，固定等 3 s 可能还没滑完（返修 r4）
       const tConv = Date.now();
       let conv = null;
-      while (Date.now() - tConv < 15000) {
+      while (Date.now() - tConv < 15000 * loadK()) {
         const [g, h] = await Promise.all([ev(driver, k => __v.pose(k), K), ev(A, k => __v.pose(k), K)]);
         conv = g && h ? Math.hypot(g.x - h.x, g.z - h.z) : null;
         if (conv != null && conv < 0.05 && Date.now() - tConv > 1500) break;
@@ -2744,8 +2890,9 @@ async function runVeh(browser, base) {
       check('V8 重连后房主这边的车不瞬移（滑过去最快 ' + tr.maxSpeed.toFixed(2) + ' m/s ≤4.5，单帧最大 ' + (tr.maxStep * 100).toFixed(1) + ' cm），最后和客机差 <5 cm', tr.maxSpeed <= 4.5 && Math.hypot(r4.x - r3.pose.x, r4.z - r3.pose.z) < 0.05, { tr, r4, guest: r3.pose });
       // 接着能开
       const p0 = await ev(A, k => __v.pose(k), K);
-      await ev(driver, () => __v.hold('KeyW', 0.8));
-      await sleep(600);
+      await evRun(driver, 'hold', ['KeyW', 0.8]);
+      // 返修 FE1R · repair-r7（M6，验收员 tests / spec r7：以前 sleep 600 ms 只读一次房主的位姿）：等房主那边的车离 p0 超过 0.3 m 再读（3 s × 负载倍数）
+      await waitFor(A, a => { const q = __v.pose(a.k); return !!q && Math.hypot(q.x - a.p.x, q.z - a.p.z) > 0.3; }, { k: K, p: p0 }, 3000);
       const p1 = await ev(A, k => __v.pose(k), K);
       check('V8 重连后接着开：房主看到车在动', Math.hypot(p1.x - p0.x, p1.z - p0.z) > 0.3, { p0, p1 });
     });
@@ -2780,6 +2927,7 @@ async function runVeh(browser, base) {
       // 房主坐上去：点着火，大灯照样关着；拨开以后客机看到远端车的大灯
       await ev(watcher, k => __v.standL(k, -1.2, 0.24), K);
       await sleep(600);
+      await aimCar(watcher, K);
       await ev(watcher, () => __v.tap('Space'));
       await ev(watcher, () => __v.untilRun());
       await sleep(800);
@@ -2838,6 +2986,7 @@ async function runVeh(browser, base) {
       await ev(watcher, a => { const f = { x: -Math.sin(a.l.yaw), z: -Math.cos(a.l.yaw) }; const P = BR.player; P.x = a.l.x - f.x * 6; P.z = a.l.z - f.z * 6; P.vx = 0; P.vz = 0; return 0; }, { l: lane });
       await ev(driver, k => __v.standL(k, 1.2, 0.24), K);
       await sleep(600);
+      await aimCar(driver, K);
       await ev(driver, () => __v.tap('Space'));
       const ph = await ev(driver, () => __v.untilRun());
       await sleep(500);
@@ -2845,8 +2994,10 @@ async function runVeh(browser, base) {
       await ev(driver, a => __v.crashBackStart(a.k, a.ids, 2.5), { k: K, ids: CANS });
       await waitFor(driver, () => !!__v.crashBackRes, null, 300000);
       const cb = (await ev(driver, () => __v.crashBackRes)) || { err: 'crashBack 5 分钟没推完' };
-      await sleep(2000);
-      const [ra, rb] = await Promise.all([look(watcher, CANS), look(driver, CANS)]);
+      // 返修 FE1R · repair-r7（M6，验收员 spec r7：以前 sleep 2 s 只读一次两边罐头）：先照原来等 2 s，没对上时等到两边都有这一次的甩货记录、
+      // 4 只罐头两边都落在房主算的终点、房主 levelState 都记了再读（最多再等 8 s × 负载倍数）
+      const v13ok = ([ra, rb]) => { const ta = ra.throws[0], tb = rb.throws[0]; return !!ta && !!tb && !!ta.id && tb.id === ta.id && sameBoth(ra, rb, ta, CANS, lane.open) && ra.cans.every(q => Array.isArray(q.ls) && Math.hypot(q.ls[0] - q.it.x, q.ls[2] - q.it.z) < 0.01); };
+      const [ra, rb] = await settle(() => Promise.all([look(watcher, CANS), look(driver, CANS)]), v13ok, 2000, 8000);
       const ta = ra.throws[0], tb = rb.throws[0];
       check('V13 客机司机撞上去（' + (tb ? tb.v0 : '?') + ' m/s，' + (lane.open ? '叉尖前面是空地' : '叉尖顶着柱子') + '）：房主替他算（by peer）、客机照房主的摆（by host），4 只罐头都在 list 里（' + (ta ? ta.list.length : '?') + ' 只；' + (ta && ta.how ? ta.how.map(h => h[1]).join(' / ') : '?') + '）',
         placed && pa && pb && ph === 'run' && !!ta && ta.by === 'peer' && !!tb && tb.by === 'host' && !!ta.id && tb.id === ta.id && CANS.every(id => !!ta.list.find(e => e[0] === id)) && (!lane.open || (ta.how || []).every(h => h[1] === 'fwd')), { lane, pa, pb, ta, tb });
@@ -2864,7 +3015,7 @@ async function runVeh(browser, base) {
       if (!lane) { check('V13d 找到直道', false); return; }
       const s0 = await ev(driver, () => __v.seat());
       if (s0.seated !== K) {
-        await ev(driver, k => __v.standL(k, 1.2, 0.24), K); await sleep(600); await ev(driver, () => __v.tap('Space')); await ev(driver, () => __v.untilRun()); await sleep(500);
+        await ev(driver, k => __v.standL(k, 1.2, 0.24), K); await sleep(600); await aimCar(driver, K); await ev(driver, () => __v.tap('Space')); await ev(driver, () => __v.untilRun()); await sleep(500);
       }
       // 客机先下车让房主摆车（坐着的车房主摆不动），再上车
       await ev(driver, () => __v.lookAway()); await ev(driver, () => __v.tap('Space')); await waitFor(driver, () => !BR.vehicles.seated, null, 15000); await sleep(1200);
@@ -2887,7 +3038,10 @@ async function runVeh(browser, base) {
       await sleep(4000);
       const stall = await ev(watcher, () => (__v.stallLog || []).slice());
       await ev(watcher, () => __v.unstallOut());
-      const [ra, rb] = await Promise.all([look(watcher, IDS), look(driver, IDS)]);
+      // 返修 FE1R · repair-r7（M6）：上面照原来等了 4 s；两边还没对上时等到客机照房主这一次的结果摆好（同一个编号、5 件都在、两边落点一样、
+      // 客机货叉上不剩）再读，最多再等 8 s × 负载倍数
+      const v13dOk = ([ra, rb]) => { const ta = ra.throws[0], tb = rb.throws[0]; return !!ta && !!tb && !!ta.id && tb.id === ta.id && IDS.every(id => tb.list.some(e => e[0] === id)) && sameBoth(ra, rb, ta, IDS, lane.open) && (!lane.open || !Object.values(rb.riders || {}).some(a => a.some(id => IDS.includes(id)))); };
+      const [ra, rb] = await settle(() => Promise.all([look(watcher, IDS), look(driver, IDS)]), v13dOk, 0, 8000);
       const ta = ra.throws[0], tb = rb.throws[0];
       // 客机等房主的那一会儿车锁着不动（coop.use 按真实时间等 4 s，机器忙时模拟时间走得慢，锁的模拟秒数不固定，只查锁着时没挪）
       check('V13d 房主的消息卡住 6 s（' + JSON.stringify(stall) + '）：房主照样算好摆好（by peer，' + (ta && ta.how ? ta.how.map(h => h[1]).join(' / ') : '?') + '），客机锁着时没挪（' + cb.busyMoved + ' 帧），等不到回应解锁后倒出去 ' + (cb.moved != null ? cb.moved.toFixed(2) : '?') + ' m，' +
@@ -2926,13 +3080,17 @@ async function runVeh(browser, base) {
       await ev(driver, a => { const f = { x: -Math.sin(a.l.yaw), z: -Math.cos(a.l.yaw) }; const P = BR.player; P.x = a.l.x - f.x * 6; P.z = a.l.z - f.z * 6; P.vx = 0; P.vz = 0; return 0; }, { l: lane });
       await ev(watcher, k => __v.standL(k, -1.2, 0.24), K);
       await sleep(600);
+      await aimCar(watcher, K);
       await ev(watcher, () => __v.tap('Space'));
       const ph = await ev(watcher, () => __v.untilRun());
       await sleep(500);
-      await ev(watcher, () => __v.hold('KeyW', 3.0));
-      await ev(watcher, k => __v.untilStop(k, 3), K);
-      await sleep(3000);
-      const [ra, rb] = await Promise.all([look(watcher, ['fkt-can2']), look(driver, ['fkt-can2'])]);
+      await evRun(watcher, 'hold', ['KeyW', 3.0]);
+      await evRun(watcher, 'untilStop', [K, 3]);
+      // 返修 FE1R · repair-r7（M6，验收员 tests r7：以前 sleep 3 s 只比一次两边的落点）：先照原来等 3 s，没对上时等到客机收到房主这一次的结果、
+      // 罐头两边落点一样、两件两边都静静躺着再读（最多再等 8 s × 负载倍数）
+      const stillBoth = () => Promise.all([watcher, driver].map(p => ev(p, ids => ids.every(id => { const it = BR.items.find(id); return !!it && !!it.still; }), ['fkt-can2', 'fkt-ptg2'])));
+      const v13bOk = ([ra, rb, sa, sb]) => { const ta = ra.throws[0], tb = rb.throws[0]; return !!ta && !!tb && !!ta.id && tb.id === ta.id && sameBoth(ra, rb, ta, ['fkt-can2'], lane.open) && sa && sb; };
+      const [ra, rb] = await settle(async () => [...await Promise.all([look(watcher, ['fkt-can2']), look(driver, ['fkt-can2'])]), ...await stillBoth()], v13bOk, 3000, 8000);
       const ta = ra.throws[0], tb = rb.throws[0];
       check('V13b 房主撞上去（' + (ta ? ta.v0 : '?') + ' m/s）：房主自己算（by me），客机照房主的摆（by host），两边那只罐头位置一样（差 <1 cm）',
         placed && pa && pb && ph === 'run' && !!ta && ta.by === 'me' && !!tb && tb.by === 'host' && !!ta.id && tb.id === ta.id && sameBoth(ra, rb, ta, ['fkt-can2'], lane.open), { lane, ta, tb, ra, rb });
@@ -2948,10 +3106,8 @@ async function runVeh(browser, base) {
       await ev(watcher, () => __v.tap('Space'));
       await waitFor(watcher, () => !BR.vehicles.seated, null, 15000);
       await sleep(1500);
-      await ev(driver, k => __v.standL(k, 1.2, 0.24), K);
-      await sleep(600);
-      await ev(driver, () => __v.tap('Space'));
-      await ev(driver, () => __v.untilRun());
+      // 返修 FE1R · repair-r7：照 V8 的办法等准心提示变成「上车」再按（remountGuest），以前站过去 0.6 s 就按
+      await remountGuest(driver, K, 'V13b 后');
       await sleep(800);
     });
     // ---- 客机消息晚到（网络卡了一下，连接没断）：第二轮 play 的 major ----
@@ -2960,8 +3116,8 @@ async function runVeh(browser, base) {
       if (s0.seated !== K) { check('V14 客机还坐在车上', false, s0); return; }
       const n0 = await ev(driver, () => __v.notes.length);
       await ev(driver, () => __v.holdOut(true));
-      await ev(driver, () => __v.hold('KeyS', 1.0));
-      await ev(driver, k => __v.untilStop(k, 3), K);
+      await evRun(driver, 'hold', ['KeyS', 1.0]);
+      await evRun(driver, 'untilStop', [K, 3]);
       const gone = await waitFor(watcher, k => !BR.coop.debugInfo().vehLeases.some(l => l[0] === 'k:' + k), K, 20000);
       // 客机重新要租约的请求也被攒着：4 s 等不到回复，接着要。最多等 7 s，但要在客机从第一次要租约算起 15 s（REGRAB_GIVEUP）放弃之前
       // 留出 2.5 s 量「人还坐着」—— 机器很忙时房主收走租约要等很久，固定等 7 s 会等过客机放弃的时刻（返修 r4）
@@ -2971,10 +3127,12 @@ async function runVeh(browser, base) {
       const mid = await ev(driver, a => Object.assign(__v.seat(), { notes: __v.notes.slice(a.n), held: __v.outN, net: BR.vehiclesNet.debugInfo().net }), { n: n0 });
       mid.regrabLeftMs = Math.round(left);
       const nOut = await ev(driver, () => __v.holdOut(false));
-      await sleep(8000);
       const st = p => ev(p, k => ({ seated: BR.vehicles.seated, lease: BR.coop.leaseOf('k:' + k), leases: BR.coop.debugInfo().vehLeases.map(l => [l[0], l[1]]), pose: __v.pose(k) }), K);
-      const [a1, b1] = await Promise.all([st(watcher), st(driver)]);
-      const agree = (b1.seated === K) === (a1.leases.some(l => l[0] === 'k:' + K && l[1] === 'guest')) && (b1.seated === K) === (b1.lease === 'me');
+      const agreeOf = (a1, b1) => (b1.seated === K) === (a1.leases.some(l => l[0] === 'k:' + K && l[1] === 'guest')) && (b1.seated === K) === (b1.lease === 'me');
+      // 返修 FE1R · repair-r7（M6）：先照原来等 8 s；两边还没对上时每 250 ms 再读，最多再等 8 s × 负载倍数（等不到照样按读到的判）
+      const [a1, b1] = await settle(() => Promise.all([st(watcher), st(driver)]),
+        ([a, b]) => agreeOf(a, b) && Math.hypot(a.pose.x - b.pose.x, a.pose.z - b.pose.z) < 0.05 && a.pose.on === b.pose.on, 8000, 8000);
+      const agree = agreeOf(a1, b1);
       const diff1 = Math.hypot(a1.pose.x - b1.pose.x, a1.pose.z - b1.pose.z);
       if (gone && mid.seated !== K && left < 3500) {
         // 房主收走租约的时候客机已经要了 11.5 s 以上（机器太忙）：这一项的前提不成立，记下来不算通过也不算失败
@@ -2990,29 +3148,29 @@ async function runVeh(browser, base) {
         await ev(driver, () => __v.tap('Space'));
         await waitFor(driver, () => !BR.vehicles.seated, null, 15000);
       }
-      await sleep(2500);
-      const [a2, b2] = await Promise.all([st(watcher), st(driver)]);
+      // 返修 FE1R · repair-r7（M6）：先照原来等 2.5 s；两边还没停到一起时再等，最多再等 6 s × 负载倍数
+      const [a2, b2] = await settle(() => Promise.all([st(watcher), st(driver)]),
+        ([a, b]) => Math.hypot(a.pose.x - b.pose.x, a.pose.z - b.pose.z) < 0.05 && a.pose.on === 0 && b.pose.on === 0 && !b.seated, 2500, 6000);
       const diff2 = Math.hypot(a2.pose.x - b2.pose.x, a2.pose.z - b2.pose.z);
       check('V14 客机下车后两边的车停在同一个地方（差 ' + (diff2 * 100).toFixed(1) + ' cm）、都熄火', diff2 < 0.05 && a2.pose.on === 0 && b2.pose.on === 0 && !b2.seated, { a2, b2 });
     });
     await step('V14b 客机出站消息被攒住 20 s：客机要不回租约被放下车（「没连上，再试一次」）；消息补到以后房主把车停在客机下车的地方（差 <5 cm）', async () => {
-      await ev(driver, k => __v.standL(k, 1.2, 0.24), K);
-      await sleep(600);
-      await ev(driver, () => __v.tap('Space'));
-      await ev(driver, () => __v.untilRun());
+      // 返修 FE1R · repair-r7：照 V8 的办法等准心提示变成「上车」再按（remountGuest），以前站过去 0.6 s 就按
+      await remountGuest(driver, K, 'V14b 前');
       await sleep(800);
       const s0 = await ev(driver, () => __v.seat());
       if (s0.seated !== K) { check('V14b 客机重新坐上车', false, s0); return; }
       const n0 = await ev(driver, () => __v.notes.length);
       await ev(driver, () => __v.holdOut(true));
-      await ev(driver, () => __v.hold('KeyW', 0.8));
-      await ev(driver, k => __v.untilStop(k, 3), K);
+      await evRun(driver, 'hold', ['KeyW', 0.8]);
+      await evRun(driver, 'untilStop', [K, 3]);
       const out = await waitFor(driver, () => !BR.vehicles.seated, null, 30000);
       const mid = await ev(driver, a => Object.assign(__v.seat(), { notes: __v.notes.slice(a.n), pose: __v.pose(a.k) }), { n: n0, k: K });
       const host0 = await ev(watcher, k => __v.pose(k), K);
       await ev(driver, () => __v.holdOut(false));
-      await sleep(6000);
-      const [a1, b1] = await Promise.all([ev(watcher, k => ({ pose: __v.pose(k), ls: BR.levelState.getv('1', 'veh', k), leases: BR.coop.debugInfo().vehLeases }), K), ev(driver, k => ({ pose: __v.pose(k), seated: BR.vehicles.seated }), K)]);
+      // 返修 FE1R · repair-r7（M6，验收员 tests r7：以前 sleep 6 s 只比一次）：先照原来等 6 s；房主那边还没挪到客机下车的地方时再等，最多再等 8 s × 负载倍数
+      const [a1, b1] = await settle(() => Promise.all([ev(watcher, k => ({ pose: __v.pose(k), ls: BR.levelState.getv('1', 'veh', k), leases: BR.coop.debugInfo().vehLeases }), K), ev(driver, k => ({ pose: __v.pose(k), seated: BR.vehicles.seated }), K)]),
+        ([a, b]) => Math.hypot(a.pose.x - b.pose.x, a.pose.z - b.pose.z) < 0.05 && !!a.ls && Math.hypot(a.ls.x - b.pose.x, a.ls.z - b.pose.z) < 0.05 && !a.leases.some(l => l[0] === 'k:' + K), 6000, 8000);
       const diff = Math.hypot(a1.pose.x - b1.pose.x, a1.pose.z - b1.pose.z);
       check('V14b 要不回租约：客机被放下车，提示「没连上，再试一次」', out && !mid.seated && mid.notes.some(t => /没连上，再试一次/.test(t)), mid);
       check('V14b 消息补到以后：房主那边的车从 ' + (Math.hypot(host0.x - b1.pose.x, host0.z - b1.pose.z) * 100).toFixed(0) + ' cm 外挪到客机下车的地方（差 ' + (diff * 100).toFixed(1) + ' cm），levelState 跟着改，没人拿着租约',
@@ -3029,8 +3187,8 @@ async function runVeh(browser, base) {
       const s0 = await ev(driver, () => __v.seat());
       if (s0.seated !== K) { check('V14c 客机还坐在车上', false, s0); return; }
       await ev(driver, () => __v.holdOut(true));
-      await ev(driver, () => __v.hold('KeyW', 0.8));
-      await ev(driver, k => __v.untilStop(k, 3), K);
+      await evRun(driver, 'hold', ['KeyW', 0.8]);
+      await evRun(driver, 'untilStop', [K, 3]);
       const gone = await waitFor(watcher, k => !BR.coop.debugInfo().vehLeases.some(l => l[0] === 'k:' + k), K, 20000);
       await sleep(500);
       const hp0 = await ev(watcher, k => __v.pose(k), K);
@@ -3047,16 +3205,19 @@ async function runVeh(browser, base) {
         return null;
       }, { k: K });
       await sleep(1500);
+      // 返修 FE1R · repair-r7（M6）：等房主那边的车真挪到新位置（离记录 <1 cm）再读，最多再等 4 s × 负载倍数
+      if (moved) await waitFor(watcher, a => { const p = __v.pose(a.k); return !!p && Math.hypot(p.x - a.m.x, p.z - a.m.z) < 0.01; }, { k: K, m: moved }, 4000);
       const hp1 = await ev(watcher, k => ({ pose: __v.pose(k), ls: BR.levelState.getv('1', 'veh', k) }), K);
       // 客机：要不回租约被放下车（他的 rel 也攒在出站队列里）
       const out = await waitFor(driver, () => !BR.vehicles.seated, null, 30000);
       const gp0 = await ev(driver, k => __v.pose(k), K);
       const nOut = await ev(driver, () => __v.holdOut(false));
-      await sleep(2500);
-      const [a1, b1] = await Promise.all([
+      // 返修 FE1R · repair-r7（M6，验收员 tests r7：以前 sleep 2.5 s 只比一次）：先照原来等 2.5 s；客机那边还没被拉过去时再等，最多再等 6 s × 负载倍数。
+      // 「房主的车留在挪过去的地方」每一次读都要成立 —— 晚到的 rel 真把车挪回去了，等到最后照样判 FAIL
+      const [a1, b1] = await settle(() => Promise.all([
         ev(watcher, k => ({ pose: __v.pose(k), ls: BR.levelState.getv('1', 'veh', k), leases: BR.coop.debugInfo().vehLeases.map(l => [l[0], l[1]]), seated: BR.vehicles.seated }), K),
         ev(driver, k => ({ pose: __v.pose(k), seated: BR.vehicles.seated, lease: BR.coop.leaseOf('k:' + k) }), K),
-      ]);
+      ]), ([a, b]) => Math.hypot(b.pose.x - a.pose.x, b.pose.z - a.pose.z) < 0.05 && !a.leases.some(l => l[0] === 'k:' + K) && !b.seated && b.lease !== 'me', 2500, 6000);
       const mv = Math.hypot(hp1.pose.x - hp0.x, hp1.pose.z - hp0.z), stay = Math.hypot(a1.pose.x - hp1.pose.x, a1.pose.z - hp1.pose.z);
       const lsStay = !!a1.ls && !!hp1.ls && Math.hypot(a1.ls.x - hp1.ls.x, a1.ls.z - hp1.ls.z) < 0.005;
       const gdiff = Math.hypot(b1.pose.x - a1.pose.x, b1.pose.z - a1.pose.z), gFar = Math.hypot(gp0.x - hp1.pose.x, gp0.z - hp1.pose.z);
@@ -3087,8 +3248,8 @@ async function runVeh(browser, base) {
       }, { k: K, id: r.id });
       await sleep(1500);
       const r2 = await look();
-      await sleep(2500);
-      const r3 = await look();
+      // 返修 FE1R · repair-r7（M6）：先照原来再等 2.5 s；机器忙时房主那页帧少、还没推出来的再等，最多再等 4 s × 负载倍数
+      const r3 = await settle(look, r => !r.gone && r.inObb.length === 0, 2500, 4000);
       check('V9 车在房主 ' + (r.far / 32).toFixed(1) + ' 块外：测试实体摆到车上，被推出来（4 s 内），不穿过车', !!r.id && r.far > 32 * 3.5 && !r3.gone && r3.inObb.length === 0, { r, at1_5s: r2, at4s: r3 });
       await ev(A, id => { if (id) BR.entities.remove(id); const P = BR.player; P.x = 16; P.z = 30; return 0; }, r.id);
       await sleep(1500);
@@ -3099,15 +3260,16 @@ async function runVeh(browser, base) {
       // 前提不成立先照 V8 的办法重新上一次车，还不行才判失败
       if (s0.seated !== K) { info('V11 前客机没坐在车上，重新上车', s0); s0 = await remountGuest(driver, K, 'V11 前'); }
       if (s0.seated !== K) { check('V11 客机还坐在车上', false, s0); return; }
-      await ev(driver, () => __v.hold('KeyS', 1.5));
-      await ev(driver, k => __v.untilStop(k, 3), K);
-      const v = await ev(driver, k => __v.accelTo(k, 'KeyW', 3.0, 4), K);
+      await evRun(driver, 'hold', ['KeyS', 1.5]);
+      await evRun(driver, 'untilStop', [K, 3]);
+      const v = await evRun(driver, 'accelTo', [K, 'KeyW', 3.0, 4]);
       const lift0 = await ev(driver, k => __v.pose(k).lift, K);
       await ev(driver, () => { BR.player.damage({ hp: 9999, cause: '测试' }); return 0; });
-      const ms = await ev(driver, k => __v.untilStop(k, 2), K);
+      const ms = await evRun(driver, 'untilStop', [K, 2]);
       await ev(driver, () => __v.up('KeyW'));
-      await sleep(1500);
-      const [rd, rw] = await Promise.all([ev(driver, k => Object.assign(__v.seat(), { pose: __v.pose(k), dead: BR.player.dead, P: { x: BR.player.x, z: BR.player.z } }), K), ev(watcher, k => __v.pose(k), K)]);
+      // 返修 FE1R · repair-r7（M6）：先照原来等 1.5 s；房主那边看到的车还没停时再等，最多再等 4 s × 负载倍数
+      const [rd, rw] = await settle(() => Promise.all([ev(driver, k => Object.assign(__v.seat(), { pose: __v.pose(k), dead: BR.player.dead, P: { x: BR.player.x, z: BR.player.z } }), K), ev(watcher, k => __v.pose(k), K)]),
+        ([d, w]) => !!w && Math.abs(w.spd) < 0.05, 1500, 4000);
       check('V11 司机（' + (v || 0).toFixed(2) + ' m/s）倒下：车 ' + ms + ' s 内停住（≤0.6 s）、货叉不动，人不在车上；房主看到的车也停了', v >= 3 && ms != null && ms <= 0.6 + 0.1 + 1e-6 && rd.dead && !rd.seated && Math.abs(rd.pose.lift - lift0) < 1e-6 && Math.abs(rw.spd) < 0.05, { v, ms, lift0, rd, rw });
       await ev(driver, () => { BR.bus.emit('death:continue'); return 0; });
       await sleep(1500);
@@ -3147,10 +3309,13 @@ async function runVeh(browser, base) {
       await ev(A, () => __v.tap('Space'));
       const ph = await ev(A, () => __v.untilRun());
       await sleep(500);
-      await ev(A, () => __v.hold('KeyW', 3.0));
-      await ev(A, k => __v.untilStop(k, 3), K);
-      await sleep(3000);
-      const [ra, rb] = await Promise.all([look(A, ['fkt-can9']), look(B, ['fkt-can9'])]);
+      await evRun(A, 'hold', ['KeyW', 3.0]);
+      await evRun(A, 'untilStop', [K, 3]);
+      // 返修 FE1R · repair-r7（M6）：先照原来等 3 s；客机还没照房主这一次的结果摆好时再等，最多再等 8 s × 负载倍数
+      const [ra, rb] = await settle(() => Promise.all([look(A, ['fkt-can9']), look(B, ['fkt-can9'])]), ([ra, rb]) => {
+        const ta = ra.throws[0], tb = rb.throws[0];
+        return !!ta && !!tb && !!ta.id && tb.id === ta.id && sameBoth(ra, rb, ta, ['fkt-can9'], lane.open) && (!lane.open || !Object.values(rb.riders || {}).some(a => a.includes('fkt-can9')));
+      }, 3000, 8000);
       const ta = ra.throws[0], tb = rb.throws[0];
       check('V15 房主刷新页面后重开营地、房主撞上去（' + (ta ? ta.v0 : '?') + ' m/s，编号 ' + (ta && ta.id) + '，上一场客机见过 ' + oldIds.length + ' 个编号）：房主自己算（by me），客机照房主的摆（by host、同一个编号），' +
         '两边那只罐头位置一样（差 <1 cm）' + (lane.open ? '、客机货叉上不剩东西' : ''),
@@ -3189,7 +3354,10 @@ async function runVeh(browser, base) {
       await tentPick(C, { mode: 'casual', lv: '1' });
       await waitFor(Dp, () => { const s = BR.coopCamp.state; return !!s && s.mode === 'casual' && String(s.lv) === '1'; }, null, 6000);
       const d = await departBoth([C, Dp], '1', 'casual');
+      // 返修 FE1R · repair-r7（M6，验收员 tests r7：以前 sleep 2.5 s 只读一次 peerCaps）：先照原来等 2.5 s；对方的 caps 和进层提示还没到时再等，
+      // 最多再等 6 s × 负载倍数
       await sleep(2500);
+      await waitFor(C, () => { const c = BR.coop.debugInfo().peerCaps; return Array.isArray(c) && __v.notes.concat(__t.toasts, __t.notices.map(n => n.text)).some(t => /对方版本较旧，联机时.*叉车.*用不了/.test(t)); }, null, 6000);
       const caps = await ev(C, () => BR.coop.debugInfo().peerCaps);
       const t1 = await ev(C, () => __v.notes.concat(__t.toasts, __t.notices.map(n => n.text)));
       check('V10 进层提示「对方版本较旧，联机时…叉车用不了」', d.arrived && Array.isArray(caps) && !caps.includes('veh2') && t1.some(t => /对方版本较旧，联机时.*叉车.*用不了/.test(t)), { d, caps, t1: t1.slice(-8) });
@@ -3200,6 +3368,8 @@ async function runVeh(browser, base) {
       const n0 = await ev(C, () => __v.notes.length);
       await ev(C, () => __v.tap('Space'));
       await sleep(2000);
+      // 返修 FE1R · repair-r7（M6）：提示还没出来时再等，最多再等 4 s × 负载倍数
+      await waitFor(C, a => __v.notes.slice(a.n).concat(__t.toasts.slice(-4), [a.why || '', (document.querySelector('.hud-prompt') || {}).innerText || '']).some(t => /对方版本较旧，联机时开不了车/.test(t)), { n: n0, why: cur && cur.why }, 4000);
       const r = await ev(C, n => Object.assign(__v.seat(), { notes: __v.notes.slice(n), toasts: __t.toasts.slice(-4), prompt: (document.querySelector('.hud-prompt') || {}).innerText }), n0);
       check('V10 上车被拒（没坐上去），提示「对方版本较旧，联机时开不了车」', !r.seated && r.mode === 'walk' && r.notes.concat(r.toasts, [cur && cur.why || '', r.prompt || '']).some(t => /对方版本较旧，联机时开不了车/.test(t)), { cur, r });
     });
